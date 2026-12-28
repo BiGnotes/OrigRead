@@ -20,11 +20,9 @@ jobs:
             - uses: gradle/actions/setup-gradle@v4
             - name: Run unit tests
               if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
-              run: >-
-                  ./gradlew
-                  testStandardGithubReleaseUnitTest
-                  testLlmGithubReleaseUnitTest
-                  --max-workers=2
+              run: |
+                  ./gradlew testStandardGithubReleaseUnitTest --max-workers=1 -Dkotlin.daemon.jvmargs=-Xmx3g
+                  ./gradlew testLlmGithubReleaseUnitTest --max-workers=1 -Dkotlin.daemon.jvmargs=-Xmx3g
             - name: Prepare release signing config
               if: startsWith(github.ref, 'refs/tags/v')
               env:
@@ -75,10 +73,9 @@ jobs:
               if: startsWith(github.ref, 'refs/tags/v')
               env:
                   RELEASE_VERSION: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}
-              run: >-
-                  ./gradlew
-                  assembleStandardGithubRelease
-                  assembleLlmGithubRelease
+              run: |
+                  ./gradlew assembleStandardGithubRelease --max-workers=1 -Dkotlin.daemon.jvmargs=-Xmx3g
+                  ./gradlew assembleLlmGithubRelease --max-workers=1 -Dkotlin.daemon.jvmargs=-Xmx3g
             - name: Clean up release signing config
               if: always() && startsWith(github.ref, 'refs/tags/v')
               run: rm -f signature/release.keystore signature/keystore_release.properties
