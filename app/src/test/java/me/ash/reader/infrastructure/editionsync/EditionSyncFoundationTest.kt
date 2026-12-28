@@ -15,19 +15,19 @@ class EditionSyncFoundationTest {
     @Test
     fun `peer package resolver is symmetric for github and google play`() {
         assertEquals(
-            "me.ash.reader.llm",
+            "me.ash.reader.dedup.llm",
             EditionSyncContract.peerPackageName(edition = "standard", channel = "github"),
         )
         assertEquals(
-            "me.ash.reader",
+            "me.ash.reader.dedup",
             EditionSyncContract.peerPackageName(edition = "llm", channel = "github"),
         )
         assertEquals(
-            "me.ash.reader.llm.google.play",
+            "me.ash.reader.dedup.llm.google.play",
             EditionSyncContract.peerPackageName(edition = "standard", channel = "googlePlay"),
         )
         assertEquals(
-            "me.ash.reader.google.play",
+            "me.ash.reader.dedup.google.play",
             EditionSyncContract.peerPackageName(edition = "llm", channel = "googlePlay"),
         )
     }
