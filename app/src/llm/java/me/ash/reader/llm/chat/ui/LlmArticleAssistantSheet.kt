@@ -242,17 +242,7 @@ fun LlmArticleAssistantSheet(
         }
     }
     val citationReturnGroup = citationReturnTarget?.let { target ->
-        if (target.annotationId != null) {
-            val annotationOrder =
-                uiState.citationAnnotations
-                    .filter { it.annotation.assistantMessageId == target.assistantMessageId }
-                    .sortedBy { it.annotation.occurrenceOrdinal }
-                    .indexOfFirst { it.annotation.id == target.annotationId }
-            citationReturnDisplay?.groupsByDisplayOrder?.get(annotationOrder + 1)
-        } else {
-            citationReturnDisplay?.groupsByDisplayOrder?.values
-                ?.firstOrNull { group -> group.refs.any { it.id == target.citationId } }
-        }
+        resolveCitationReturnGroup(citationReturnDisplay, target.annotationId, target.citationId)
     }
     val citationReturnDisplayOrder = citationReturnGroup?.displayOrder
     val citationReturnBlockIndex =
@@ -290,12 +280,16 @@ fun LlmArticleAssistantSheet(
             if (sheetState.isVisible) {
                 if (!citationSheetExitInFlight) {
                     citationSheetExitInFlight = true
-                    onNavigateReaderCitation(request)
                     coroutineScope.launch {
                         try {
+                            onNavigateReaderCitation(request)
                             sheetState.hide()
                         } finally {
-                            onCitationExitAnimationComplete()
+                            try {
+                                onCitationExitAnimationComplete()
+                            } finally {
+                                citationSheetExitInFlight = false
+                            }
                         }
                     }
                 }
@@ -423,7 +417,7 @@ fun LlmArticleAssistantSheet(
                     target.citationId,
                     target.annotationId,
                 )
-            if (!targetExists || (target.annotationId == null && blockIndex == null)) {
+            if (isCitationReturnExhausted(targetExists, target.annotationId, blockIndex, uiState.citationAnnotations)) {
                 // legacy malformed Citation 宁可失效也不猜位置；同时必须结束 pending return，
                 // 否则 Reader→Chat 会永远停在一个“目标存在但不可定位”的半完成状态。
                 onCitationReturnConsumed()
@@ -453,7 +447,11 @@ fun LlmArticleAssistantSheet(
             // composer and put the caret there. Ordinary Chat openings keep the existing draft and
             // do not steal focus because selectedText is null on those paths.
             input = selectedText
-            inputFocusRequester.requestFocus()
+            try {
+                inputFocusRequester.requestFocus()
+            } catch (error: IllegalStateException) {
+                timber.log.Timber.w(error, "Chat input is no longer attached")
+            }
         }
     }
     LaunchedEffect(articleAnalysisRequested) {
@@ -785,11 +783,7 @@ fun LlmArticleAssistantSheet(
                     onReasoningEffortChange = viewModel::setReasoningEffort,
                     onQuickMessage = viewModel::sendQuickMessage,
                     onSend = {
-                        val text = input.trim()
-                        if (text.isNotBlank()) {
-                            input = ""
-                            viewModel.sendMessage(text)
-                        }
+                        input = submitChatDraft(input, viewModel::sendMessage)
                     },
                     onStop = viewModel::stopGeneration,
                 )
@@ -2801,7 +2795,7 @@ private fun WebSearchResultsSheet(
                         WebSearchResultCard(
                             result = result,
                             onOpen = { sourceUrl ->
-                                runCatching { uriHandler.openUri(sourceUrl) }
+                                runCatching { uriHandler.openUri(sourceUrl) }.onFailure { timber.log.Timber.w(it, "Unable to open citation source") }
                             },
                         )
                     }
@@ -3144,7 +3138,7 @@ private fun ContextSourcesSheet(
                                 }
                             } ?: ref.sourceUrl?.let { sourceUrl ->
                                 TextButton(
-                                    onClick = { runCatching { uriHandler.openUri(sourceUrl) } },
+                                    onClick = { runCatching { uriHandler.openUri(sourceUrl) }.onFailure { timber.log.Timber.w(it, "Unable to open citation source") } },
                                     modifier = Modifier.align(Alignment.End),
                                 ) {
                                     Text(stringResource(R.string.llm_context_open_source))
@@ -3210,7 +3204,7 @@ private fun ManualToolSheet(
         containerColor = MaterialTheme.colorScheme.surface,
     ) {
         Column(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp),
+            modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Text(
@@ -3340,7 +3334,7 @@ private fun WebSearchModeSheet(
         containerColor = MaterialTheme.colorScheme.surface,
     ) {
         Column(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp),
+            modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Text(
