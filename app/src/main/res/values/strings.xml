@@ -393,7 +393,7 @@
     <string
     name="open_source_licenses">Open source licenses</string>
     <string name="github_link"
-    translatable="false">https://github.com/ZGMFX01A/OrigRead</string>
+    translatable="false">https://github.com/BiGnotes/OrigRead</string>
     <string
     name="desktop_github_link" translatable="false">https://github.com/ZGMFX01A/OrigRead-Desktop</string>
     <string
@@ -411,7 +411,7 @@
     <string name="origread_open_source_footer">Designed for focus · Open source</string>
     <string
     name="update_link" translatable="false">
-  https://api.github.com/repos/ZGMFX01A/OrigRead/releases/latest</string>
+  https://api.github.com/repos/BiGnotes/OrigRead/releases/latest</string>
     <string name="change_log">
   Changelog</string>
     <string name="update">Update</string>

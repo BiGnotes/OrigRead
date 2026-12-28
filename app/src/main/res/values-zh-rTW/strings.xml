@@ -225,7 +225,7 @@
   <string name="origread_tagline">來源優先的閱讀器</string>
   <string name="origread_github_repository">GitHub 專案倉庫</string>
   <string name="origread_open_source_footer">專注閱讀 · 開源構建</string>
-  <string name="update_link">https://api.github.com/repos/ZGMFX01A/OrigRead/releases/latest</string>
+  <string name="update_link">https://api.github.com/repos/BiGnotes/OrigRead/releases/latest</string>
   <string name="change_log">更新日誌</string>
   <string name="update">更新</string>
   <string name="software_update">軟體更新</string>

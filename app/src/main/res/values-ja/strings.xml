@@ -230,7 +230,7 @@
     <string name="origread_tagline">情報源を大切にするリーダー</string>
     <string name="origread_github_repository">GitHubリポジトリ</string>
     <string name="origread_open_source_footer">読むことに集中 · オープンソース</string>
-    <string name="update_link">https://api.github.com/repos/ZGMFX01A/OrigRead/releases/latest</string>
+    <string name="update_link">https://api.github.com/repos/BiGnotes/OrigRead/releases/latest</string>
     <string name="change_log">更新内容</string>
     <string name="update">更新</string>
     <string name="software_update">ソフトウェア更新</string>

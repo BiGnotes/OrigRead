@@ -236,7 +236,7 @@
     <string name="origread_tagline">Un lector que prioriza las fuentes</string>
     <string name="origread_github_repository">Proyecto en GitHub</string>
     <string name="origread_open_source_footer">Centrado en leer · Código abierto</string>
-    <string name="update_link">https://api.github.com/repos/ZGMFX01A/OrigRead/releases/latest</string>
+    <string name="update_link">https://api.github.com/repos/BiGnotes/OrigRead/releases/latest</string>
     <string name="change_log">Novedades</string>
     <string name="update">Actualizar</string>
     <string name="software_update">Actualizaciones</string>

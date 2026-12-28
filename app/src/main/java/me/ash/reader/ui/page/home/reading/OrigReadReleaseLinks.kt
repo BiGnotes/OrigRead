@@ -1,9 +1,9 @@
 package me.ash.reader.ui.page.home.reading
 
 private const val ORIGREAD_RELEASE_TAG_PREFIX =
-    "https://github.com/ZGMFX01A/OrigRead/releases/tag/"
+    "https://github.com/BiGnotes/OrigRead/releases/tag/"
 private const val ORIGREAD_RELEASE_DOWNLOAD_PREFIX =
-    "https://github.com/ZGMFX01A/OrigRead/releases/download/"
+    "https://github.com/BiGnotes/OrigRead/releases/download/"
 
 internal data class OrigReadReleaseLinks(
     val releasePageUrl: String,

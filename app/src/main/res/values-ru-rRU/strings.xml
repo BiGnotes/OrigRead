@@ -101,7 +101,7 @@
     <string name="icons">Иконки</string>
     <string name="horizontal_padding">Горизонтальный отступ</string>
     <string name="on_start">На старте</string>
-    <string name="update_link">https://api.github.com/repos/ZGMFX01A/OrigRead/releases/latest</string>
+    <string name="update_link">https://api.github.com/repos/BiGnotes/OrigRead/releases/latest</string>
     <string name="open_source_licenses">Лицензии свободного ПО</string>
     <string name="sponsor">Спонсор</string>
     <string name="reading_page">Страница чтения</string>
