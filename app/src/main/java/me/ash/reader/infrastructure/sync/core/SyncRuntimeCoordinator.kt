@@ -1,0 +1,360 @@
+package me.ash.reader.infrastructure.sync.core
+
+import androidx.room.withTransaction
+import java.util.UUID
+import javax.inject.Inject
+import javax.inject.Singleton
+import kotlinx.coroutines.sync.withLock
+import me.ash.reader.domain.model.account.AccountType
+import me.ash.reader.infrastructure.db.AndroidDatabase
+import me.ash.reader.infrastructure.sync.identity.SyncIdentityBackfillSupport
+
+class SyncActorRollbackDetectedException(message: String) : IllegalStateException(message)
+
+/** 管理账户绑定与捕获屏障；设备见证和写者代次由 SyncActorAuthority 统一裁决。 */
+@Singleton
+class SyncRuntimeCoordinator @Inject constructor(
+    private val database: AndroidDatabase,
+    private val actors: SyncActorAuthority,
+) {
+    @Inject lateinit var pagedSnapshotStore: SyncPagedSnapshotStore
+    @Inject lateinit var snapshotOwners: SyncSnapshotSpaceOwner
+    private val mutex get() = database.syncProjectionMutex
+
+    /** 保留既有同步绑定的生命周期，新空间才进入准备态。 */
+    suspend fun prepareSpace(
+        localAccountId: Int,
+        syncSpaceId: String? = null,
+        now: Long = System.currentTimeMillis(),
+    ): SyncWritableActorContext =
+        mutex.withLock {
+            database.withTransaction {
+                requirePhaseALocalAccount(localAccountId)
+                val existing = database.syncRuntimeDao().findBinding(localAccountId)
+                val effectiveSyncSpaceId = existing?.syncSpaceId ?: syncSpaceId ?: UUID.randomUUID().toString()
+                check(existing == null || syncSpaceId == null || existing.syncSpaceId == syncSpaceId) {
+                    "Local account $localAccountId is already bound to another Sync Space"
+                }
+                SyncIdentityBackfillSupport.ensureSpace(database.syncSpaceDao(), effectiveSyncSpaceId, now)
+                // 旧空间准备失败后仍应捕获本地意图，不能提前降为无 Outbox 的 PREPARING。
+                val lifecycle = existing?.let { SyncSpaceLifecycleState.valueOf(it.lifecycleState) }
+                    ?: SyncSpaceLifecycleState.PREPARING
+                val binding = SyncLocalSpaceBindingEntity(
+                    localAccountId = localAccountId,
+                    syncSpaceId = effectiveSyncSpaceId,
+                    lifecycleState = lifecycle.name,
+                    genesisSessionId = existing?.genesisSessionId,
+                    createdAt = existing?.createdAt ?: now,
+                    updatedAt = now,
+                )
+                database.syncRuntimeDao().upsertBinding(binding)
+                writerContext(binding, now)
+            }
+        }
+
+    /** 复用未完成的会话与稳定基线 ID，失败且没有可发布副本时重新获取 cut。 */
+    suspend fun beginGenesisCapture(
+        localAccountId: Int,
+        genesisSessionId: String = UUID.randomUUID().toString(),
+        now: Long = System.currentTimeMillis(),
+    ): SyncWritableActorContext =
+        mutex.withLock {
+            database.withTransaction {
+                requirePhaseALocalAccount(localAccountId)
+                val binding = checkNotNull(database.syncRuntimeDao().findBinding(localAccountId))
+                val sessionId = binding.genesisSessionId ?: genesisSessionId
+                val existing = database.syncGenesisDao().findSession(sessionId)
+                val recapture = existing != null && mustRecapture(existing)
+                val capture = binding.copy(
+                    lifecycleState = SyncSpaceLifecycleState.GENESIS_CAPTURING.name,
+                    genesisSessionId = sessionId,
+                    updatedAt = now,
+                )
+                val context = writerContext(capture, now)
+                database.syncRuntimeDao().upsertBinding(capture)
+                database.syncGenesisDao().upsertSession(
+                    existing?.copy(
+                        state = if (existing.state == SyncGenesisStage.FAILED.name && existing.snapshotBundleId != null)
+                            SyncGenesisStage.SNAPSHOT_BUILT.name else if (existing.state == SyncGenesisStage.FAILED.name)
+                            SyncGenesisStage.CAPTURING.name else existing.state,
+                        // 尚未发布的失败捕获不能继续使用旧 cut 覆盖后来出现的 mutation。
+                        crossDbCutId = if (recapture) null else existing.crossDbCutId,
+                        cutFrontierJson = if (recapture) null else existing.cutFrontierJson,
+                        capturedAt = if (recapture) null else existing.capturedAt,
+                        failureReason = null,
+                        updatedAt = now,
+                    )
+                        ?: SyncGenesisSessionEntity(
+                            genesisSessionId = sessionId,
+                            syncSpaceId = binding.syncSpaceId,
+                            genesisBaselineId = UUID.randomUUID().toString(),
+                            state = SyncGenesisStage.CAPTURING.name,
+                            createdAt = now,
+                            updatedAt = now,
+                        )
+                )
+                context
+            }
+        }
+
+    /** 私有完整页可以补写 Reader 发布；只有没有完整页且没有已发布 bundle 的失败才重新取 cut。 */
+    private fun mustRecapture(session: SyncGenesisSessionEntity): Boolean =
+        session.state == SyncGenesisStage.FAILED.name && session.snapshotBundleId == null &&
+            pagedSnapshotStore.find("genesis:paged:${session.genesisBaselineId}")?.state !in setOf("FROZEN", "VERIFIED")
+
+    /** 尾日志追平后结束 Genesis 会话并恢复正常写入。 */
+    suspend fun markActive(
+        localAccountId: Int,
+        now: Long = System.currentTimeMillis(),
+    ): SyncWritableActorContext =
+        mutex.withLock {
+            database.withTransaction {
+                requirePhaseALocalAccount(localAccountId)
+                val binding = checkNotNull(database.syncRuntimeDao().findBinding(localAccountId))
+                val updated =
+                    binding.copy(
+                        lifecycleState = SyncSpaceLifecycleState.ACTIVE.name,
+                        genesisSessionId = null,
+                        updatedAt = now,
+                    )
+                database.syncRuntimeDao().upsertBinding(updated)
+                writerContext(updated, now)
+            }
+        }
+
+    /** 请求停止本空间快照，再在投影屏障内暂停后续捕获。 */
+    suspend fun pause(localAccountId: Int, now: Long = System.currentTimeMillis()) {
+        database.syncRuntimeDao().findBinding(localAccountId)?.let { snapshotOwners.requestCancel(it.syncSpaceId) }
+        mutex.withLock {
+            database.withTransaction {
+                val binding = checkNotNull(database.syncRuntimeDao().findBinding(localAccountId))
+                database.syncRuntimeDao().upsertBinding(
+                    binding.copy(
+                        lifecycleState = SyncSpaceLifecycleState.PAUSED.name,
+                        updatedAt = now,
+                    )
+                )
+            }
+        }
+    }
+
+    /**
+     * Removes only this installation's Local Account -> Sync Space attachment.
+     *
+     * Account deletion is a local purge, not a Space-wide GLOBAL_DELETE. The historical Sync
+     * Space/Operation state remains available for protocol recovery, while the active local actor
+     * is retired so a later re-join cannot continue the old writer sequence accidentally.
+     *
+     * The caller-supplied account deletion runs under the same mutation mutex and Room
+     * transaction as the detach, preventing an orphan ACTIVE binding if either side fails.
+     */
+    suspend fun <T> detachLocalAccount(
+        localAccountId: Int,
+        now: Long = System.currentTimeMillis(),
+        block: suspend () -> T,
+    ): T =
+        mutex.withLock {
+            database.withTransaction {
+                database.syncRuntimeDao().findBinding(localAccountId)?.let { binding ->
+                    actors.detach(binding.syncSpaceId, now)
+                    // 解绑只收回本机投影工作，保留同步历史及其他空间引用。
+                    database.syncBlobDao().forgetArticleProjections(binding.syncSpaceId)
+                    database.syncInboxDao().forgetClearedArticles(binding.syncSpaceId)
+                    database.syncRuntimeDao().deleteBinding(localAccountId)
+                }
+                block()
+            }
+        }
+
+    /**
+     * Repairs bindings left by builds that deleted Account rows before R10 local-detach handling
+     * existed. Run before allocating a new auto-generated Account id so SQLite id reuse cannot
+     * attach a new account to an unrelated historical Sync Space.
+     */
+    suspend fun purgeOrphanBindings(
+        now: Long = System.currentTimeMillis(),
+    ): Int =
+        mutex.withLock {
+            database.withTransaction {
+                val orphans = database.syncRuntimeDao().listOrphanBindings()
+                orphans.forEach { binding ->
+                    actors.detach(binding.syncSpaceId, now)
+                    // 解绑只收回本机投影工作，保留同步历史及其他空间引用。
+                    database.syncBlobDao().forgetArticleProjections(binding.syncSpaceId)
+                    database.syncInboxDao().forgetClearedArticles(binding.syncSpaceId)
+                    database.syncRuntimeDao().deleteBinding(binding.localAccountId)
+                }
+                orphans.size
+            }
+        }
+
+    /** 查找当前可写绑定；未参与同步的账户仍允许普通本地写入。 */
+    suspend fun currentWritableContext(
+        localAccountId: Int,
+        now: Long = System.currentTimeMillis(),
+    ): SyncWritableActorContext? = mutex.withLock { writableBindingLocked(localAccountId, now) }
+
+    /** 只在已知的非捕获状态跳过 Outbox；损坏的状态不得伪装成未开启同步。 */
+    private suspend fun writableBindingLocked(accountId: Int, now: Long): SyncWritableActorContext? =
+        database.withTransaction {
+            if (!isPhaseALocalAccount(accountId)) return@withTransaction null
+            val binding = database.syncRuntimeDao().findBinding(accountId) ?: return@withTransaction null
+            when (SyncSpaceLifecycleState.valueOf(binding.lifecycleState)) {
+                SyncSpaceLifecycleState.PREPARING, SyncSpaceLifecycleState.PAUSED -> null
+                SyncSpaceLifecycleState.REBASE_PREPARE -> error("SYNC_INSTALLING_RETRYABLE: Snapshot installation is in progress")
+                SyncSpaceLifecycleState.GENESIS_CAPTURING, SyncSpaceLifecycleState.STAGING, SyncSpaceLifecycleState.ACTIVE ->
+                    writerContext(binding, now)
+            }
+        }
+
+    /**
+     * All local mutation capture paths use this lock for the whole business-database transaction. A
+     * Genesis Snapshot can therefore hold the same lock while it copies both the current rows and the
+     * cut metadata, closing the old “read Main DB, then read Chat DB” write window for captured paths.
+     */
+    suspend fun <T> withLocalMutation(
+        localAccountId: Int,
+        block: suspend (SyncWritableActorContext?) -> T,
+    ): T {
+        // 在等待投影屏障之前读取持久 fence，安装中的用户写入立即返回可重试错误。
+        check(database.syncRuntimeDao().findBinding(localAccountId)?.lifecycleState != SyncSpaceLifecycleState.REBASE_PREPARE.name) {
+            "SYNC_INSTALLING_RETRYABLE: Snapshot installation is in progress"
+        }
+        return mutex.withLock {
+            block(writableBindingLocked(localAccountId, System.currentTimeMillis()))
+        }
+    }
+
+    /** cut 必须在冻结前把两库已经分配的序号全部落实为签名日志。 */
+    data class GenesisBarrier(val accountId: Int, val now: Long, val seal: suspend () -> Unit)
+
+    /** 先封住写者，完成最后一批本机签名，再取前缀。已有固定来源不重复封口或抬高原 cut。 */
+    suspend fun <T> captureGenesisCutWithBarrier(
+        input: GenesisBarrier,
+        block: suspend (SyncGenesisCut, SyncGenesisSessionEntity) -> T,
+    ): T = mutex.withLock {
+        val binding = checkNotNull(database.syncRuntimeDao().findBinding(input.accountId))
+        val sessionId = checkNotNull(binding.genesisSessionId)
+        val session = checkNotNull(database.syncGenesisDao().findSession(sessionId))
+        if (session.crossDbCutId == null) input.seal()
+        val cut = captureGenesisCutLocked(input.accountId, input.now)
+        block(cut, checkNotNull(database.syncGenesisDao().findSession(sessionId)))
+    }
+
+    /** 在同一事务读取 Reader 写者与已应用前缀，并冻结可重放的原始 cut。 */
+    private suspend fun captureGenesisCutLocked(
+        localAccountId: Int,
+        now: Long,
+    ): SyncGenesisCut =
+        database.withTransaction {
+            val binding = checkNotNull(database.syncRuntimeDao().findBinding(localAccountId))
+            val sessionId = checkNotNull(binding.genesisSessionId) {
+                "Genesis capture has not started for account $localAccountId"
+            }
+            val session = checkNotNull(database.syncGenesisDao().findSession(sessionId))
+            if (session.crossDbCutId != null && session.cutFrontierJson != null) {
+                return@withTransaction session.toGenesisCut()
+            }
+            check(binding.lifecycleState == SyncSpaceLifecycleState.GENESIS_CAPTURING.name) {
+                "Genesis cut requires GENESIS_CAPTURING, got ${binding.lifecycleState}"
+            }
+            checkNotNull(database.syncRuntimeDao().findActiveActor(binding.syncSpaceId))
+            val prefixes = database.syncRuntimeDao().readerCutPrefixes(binding.syncSpaceId).groupBy { it.lane }
+            // 空 lane 也进入规范编码，Chat 的独立前缀仍由所属版本在共同 cut 上追加。
+            val laneFrontiers = SyncReplicationLane.entries.associate { lane ->
+                lane.wireName to prefixes[lane.wireName].orEmpty().associate { it.actor to it.sequence }
+            }
+            val cut =
+                SyncGenesisCut(
+                    syncSpaceId = session.syncSpaceId,
+                    genesisSessionId = session.genesisSessionId,
+                    genesisBaselineId = session.genesisBaselineId,
+                    crossDbCutId = UUID.randomUUID().toString(),
+                    capturedAt = now,
+                    laneFrontiers = laneFrontiers,
+                )
+            database.syncGenesisDao().upsertSession(
+                session.copy(
+                    state = SyncGenesisStage.CUT_CAPTURED.name,
+                    crossDbCutId = cut.crossDbCutId,
+                    cutFrontierJson = SyncGenesisCodec.encodeFrontiers(cut.laneFrontiers),
+                    capturedAt = cut.capturedAt,
+                    updatedAt = now,
+                )
+            )
+            cut
+        }
+
+    /** 入口短核对绑定；持久围栏控制整个安装的可见性，长任务不占住政策和正文到达屏障。 */
+    suspend fun <T> withSnapshotInstallBarrier(localAccountId: Int, block: suspend (SyncLocalSpaceBindingEntity) -> T): T {
+        val binding = mutex.withLock { checkNotNull(database.syncRuntimeDao().findBinding(localAccountId)) }
+        return block(binding)
+    }
+
+    /** Run a snapshot/cutover step while captured local mutation paths are paused. */
+    suspend fun <T> withGenesisBarrier(
+        localAccountId: Int,
+        block: suspend (SyncGenesisSessionEntity) -> T,
+    ): T =
+        mutex.withLock {
+            val session =
+                database.withTransaction {
+                    val binding = checkNotNull(database.syncRuntimeDao().findBinding(localAccountId))
+                    val sessionId = checkNotNull(binding.genesisSessionId)
+                    val current = checkNotNull(database.syncGenesisDao().findSession(sessionId))
+                    check(
+                        current.state in setOf(
+                            SyncGenesisStage.CAPTURING.name,
+                            SyncGenesisStage.CUT_CAPTURED.name,
+                            SyncGenesisStage.SNAPSHOT_BUILT.name,
+                            SyncGenesisStage.TAIL_REPLAY.name,
+                        )
+                    ) { "Genesis barrier cannot run in ${current.state}" }
+                    current
+                }
+            block(session)
+        }
+
+    /** 绑定和观察知识必须与本次实际使用的 actor 处于同一个 Reader 视图。 */
+    private suspend fun writerContext(
+        binding: SyncLocalSpaceBindingEntity,
+        now: Long,
+    ): SyncWritableActorContext {
+        val actor = actors.resolve(binding.syncSpaceId, now)
+        return SyncWritableActorContext(
+            localAccountId = binding.localAccountId,
+            syncSpaceId = binding.syncSpaceId,
+            deviceId = actor.deviceId,
+            actorIncarnationId = actor.actorIncarnationId,
+            lifecycleState = SyncSpaceLifecycleState.valueOf(binding.lifecycleState),
+            observedGenesisBaselinesByLane = observedGenesisBaselinesLocked(binding.syncSpaceId),
+        )
+    }
+
+    private suspend fun isPhaseALocalAccount(localAccountId: Int): Boolean =
+        database.accountDao().queryById(localAccountId)?.type?.id == AccountType.Local.id
+
+    private suspend fun requirePhaseALocalAccount(localAccountId: Int) {
+        check(isPhaseALocalAccount(localAccountId)) {
+            "R10 Phase A only supports Local Account"
+        }
+    }
+
+    /** 正式分页会话读取已经发布或安装的基线观察，不能把接收中的私有页算作知识。 */
+    suspend fun observedGenesisBaselines(syncSpaceId: String): Map<String, List<String>> =
+        mutex.withLock { observedGenesisBaselinesLocked(syncSpaceId) }
+
+    /** 运行中写者与快照生成方必须看到相同的已发布基线，私有接收页不进入因果上下文。 */
+    private suspend fun observedGenesisBaselinesLocked(syncSpaceId: String) =
+        SyncGenesisObservations.read(database.syncGenesisDao(), syncSpaceId) { pagedSnapshotStore }
+
+    private fun SyncGenesisSessionEntity.toGenesisCut(): SyncGenesisCut =
+        SyncGenesisCut(
+            syncSpaceId = syncSpaceId,
+            genesisSessionId = genesisSessionId,
+            genesisBaselineId = genesisBaselineId,
+            crossDbCutId = checkNotNull(crossDbCutId),
+            capturedAt = checkNotNull(capturedAt) { "SNAPSHOT_CUT_TIME_MISSING: original capture time is required" },
+            laneFrontiers = SyncGenesisCodec.decodeFrontiers(checkNotNull(cutFrontierJson)),
+        )
+}
