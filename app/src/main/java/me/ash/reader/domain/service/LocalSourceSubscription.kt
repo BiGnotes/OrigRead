@@ -19,10 +19,14 @@ internal suspend fun LocalRssService.saveSourceSubscription(request: Subscriptio
         val feed = request.buildLocalFeed()
         val articles = rssHelper.buildArticlesFromSyndEntries(feed, feed.accountId, request.searchedFeed.entries)
         val filtered = articleFilterEngine.filterBeforeInsert(articles, feed.name)
-        saveSourceConfiguration(feed.id, request)
         val cache = request.initialHttpCache(feed)
-        if (cache == null) localSubscriptionDao.insertFeedWithArticles(feed, filtered)
-        else localSubscriptionDao.insertFeedArticlesAndCache(feed, filtered, cache)
+        // 来源与其配置共用 Reader 事务。配置对端身份依赖新增来源的映射，由同步前的配置对账发布。
+        val scope = me.ash.reader.infrastructure.sync.core.SyncLibrarySelection(articleFeedIds = setOf(feed.id))
+        syncMutations.captureLibraryMutation(feed.accountId, scope) {
+            saveSourceConfiguration(feed.id, request)
+            if (cache == null) localSubscriptionDao.insertFeedWithArticles(feed, filtered)
+            else localSubscriptionDao.insertFeedArticlesAndCache(feed, filtered, cache)
+        }
         ConfigurationChangeNotifier.notifyChanged("feed_added")
         SubscriptionResult(feed.id, created = true)
     }

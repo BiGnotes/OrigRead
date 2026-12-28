@@ -1,5 +1,7 @@
 package me.ash.reader.domain.service
 
+import me.ash.reader.infrastructure.sync.core.SyncLibrarySelection
+
 import androidx.work.ListenableWorker
 import androidx.work.workDataOf
 import java.util.Date
@@ -71,17 +73,22 @@ private suspend fun LocalRssService.syncLocalSource(feed: Feed, fetchedAt: Date)
         fetched.failure?.let { throw it }
         if (fetched.notModified) return SourceSyncStatus.UNCHANGED
         val effectiveFeed = fetched.feedWithArticle.feed
-        removeObsoleteWebsiteArticles(fetched)
         val archives = feedDao.queryArchivedArticles(effectiveFeed.id)
         val archivedLinks = archives.map { it.link }.filter { it.isNotBlank() }.toSet()
         val archivedIds = archives.mapNotNull { it.articleId }.toSet()
         val filtered = articleFilterEngine.filterBeforeInsert(
             fetched.feedWithArticle.articles.filterNot { it.id in archivedIds || it.link in archivedLinks }, effectiveFeed.name,
         )
-        val newArticles = when (effectiveFeed.sourceType) {
-            SourceType.JSON -> updateJsonArticlesAndInsertNew(effectiveFeed, filtered)
-            SourceType.WEBSITE -> updateWebsiteArticlesAndInsertNew(effectiveFeed, filtered)
-            SourceType.RSS -> articleDao.insertRssWithCache(filtered, effectiveFeed, fetched.pendingCache)
+        // 网络与过滤在事务外完成；同一来源的增删及 validator 与 Outbox 一起提交。
+        val scope = refreshScope(fetched, filtered)
+        val newArticles = syncMutations.captureLibraryMutation(feed.accountId, scope) {
+            if (!applyDetectedChanges(feed, fetched)) return@captureLibraryMutation emptyList()
+            removeObsoleteWebsiteArticles(fetched)
+            when (effectiveFeed.sourceType) {
+                SourceType.JSON -> updateJsonArticlesAndInsertNew(effectiveFeed, filtered)
+                SourceType.WEBSITE -> updateWebsiteArticlesAndInsertNew(effectiveFeed, filtered)
+                SourceType.RSS -> articleDao.insertRssWithCache(filtered, effectiveFeed, fetched.pendingCache)
+            }
         }
         if (effectiveFeed.isNotification && newArticles.isNotEmpty()) {
             notificationHelper.notify(fetched.feedWithArticle.copy(articles = newArticles))
@@ -96,6 +103,20 @@ private suspend fun LocalRssService.syncLocalSource(feed: Feed, fetchedAt: Date)
     }
 }
 
+/** RSS 只插入新 ID，JSON 和网站按链接更新；只有自动规则清理可能删除范围外的文章。 */
+private fun refreshScope(
+    fetched: LocalSourceService.SyncFetchResult, articles: List<me.ash.reader.domain.model.article.Article>,
+): SyncLibrarySelection {
+    val feed = fetched.feedWithArticle.feed
+    return when {
+        feed.sourceType == SourceType.RSS -> SyncLibrarySelection(
+            feedIds = setOf(feed.id), articleIds = articles.mapTo(linkedSetOf()) { it.id },
+        )
+        fetched.websiteCleanupRule != null -> SyncLibrarySelection(articleFeedIds = setOf(feed.id))
+        else -> SyncLibrarySelection(articleLinksByFeed = mapOf(feed.id to articles.map { it.link }))
+    }
+}
+
 /** 网站规则原有误收清理保留，RSS 和 JSON 不使用网站清理策略。 */
 private suspend fun LocalRssService.removeObsoleteWebsiteArticles(fetched: LocalSourceService.SyncFetchResult) {
     val feed = fetched.feedWithArticle.feed
@@ -105,4 +126,27 @@ private suspend fun LocalRssService.removeObsoleteWebsiteArticles(fetched: Local
     val existing = articleDao.queryCleanupMetadataByFeedId(feed.accountId, feed.id)
     val obsolete = parser.findObsoleteArticleIds(existing, fetched.feedWithArticle.articles)
     if (obsolete.isNotEmpty()) articleDao.deleteByIds(obsolete)
+}
+
+/** 失败转移只采纳本次探测改动，网络等待期间的用户编辑优先。 */
+private suspend fun LocalRssService.applyDetectedChanges(
+    original: Feed,
+    fetched: LocalSourceService.SyncFetchResult,
+): Boolean {
+    val detected = fetched.feedWithArticle.feed
+    if (detected.url == original.url && detected.sourceType == original.sourceType &&
+        detected.name == original.name && fetched.resolvedSubscription == null) return true
+    val latest = feedDao.queryById(original.id) ?: return false
+    if (latest.url != original.url || latest.sourceType != original.sourceType) return false
+    val merged = latest.copy(
+        name = if (latest.name == original.name) detected.name else latest.name,
+        url = detected.url,
+        sourceType = detected.sourceType,
+        icon = if (latest.icon == original.icon) detected.icon else latest.icon,
+        isFullContent = if (latest.isFullContent == original.isFullContent) detected.isFullContent else latest.isFullContent,
+        isBrowser = if (latest.isBrowser == original.isBrowser) detected.isBrowser else latest.isBrowser,
+    )
+    if (merged != latest) feedDao.update(merged)
+    fetched.resolvedSubscription?.let { rssHubSubscriptionRepository.recordResolvedSubscription(latest.id, it) }
+    return true
 }

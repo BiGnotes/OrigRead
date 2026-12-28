@@ -30,8 +30,11 @@ class ReaderContentCache @Inject constructor(
     private val cacheMutex = Mutex()
 
     /** 仅读取已发布文件；不存在、空文件或纯空白文件均视为未命中。 */
-    suspend fun read(article: Article): String = accessCache("读取") {
-        val file = cacheFile(article.id, article.accountId)
+    suspend fun read(article: Article): String = read(article.id, article.accountId)
+
+    /** 快照读取已固定的账户，不依赖当前界面。 */
+    suspend fun read(articleId: String, accountId: Int): String = accessCache("读取") {
+        val file = cacheFile(articleId, accountId)
         val content = try {
             Files.newBufferedReader(file.toPath(), Charsets.UTF_8).use { it.readText() }
         } catch (error: NoSuchFileException) {
@@ -43,9 +46,12 @@ class ReaderContentCache @Inject constructor(
     }
 
     /** 完整正文先写临时文件，再一次发布；失败不会截断已有有效正文。 */
-    suspend fun write(content: String, article: Article): Unit = accessCache("写入") {
+    suspend fun write(content: String, article: Article): Unit = write(content, article.id, article.accountId)
+
+    /** 远端正文回放与本地抓取共用原子发布路径。 */
+    suspend fun write(content: String, articleId: String, accountId: Int): Unit = accessCache("写入") {
         require(content.isNotBlank()) { "不能缓存空白正文" }
-        writeAtomically(cacheFile(article.id, article.accountId), content)
+        writeAtomically(cacheFile(articleId, accountId), content)
     }
 
     /** 归档删除与读写共用互斥，避免删除正在发布的同一缓存条目。 */

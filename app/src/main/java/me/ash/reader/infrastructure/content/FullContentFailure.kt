@@ -14,6 +14,7 @@ enum class FullContentFailureReason {
     PAGE_UNAVAILABLE,
     INVALID_URL,
     NETWORK,
+    SYNC_PENDING,
     /** 正文缓存读写、空间或权限故障，与网络请求失败分开提示。 */
     STORAGE,
     UNKNOWN,

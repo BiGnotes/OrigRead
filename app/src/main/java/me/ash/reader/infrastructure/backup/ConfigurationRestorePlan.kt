@@ -1,5 +1,7 @@
 package me.ash.reader.infrastructure.backup
 
+import me.ash.reader.infrastructure.sync.core.LocalFeedConfigStore
+import me.ash.reader.infrastructure.sync.core.LocalConfigStore
 import me.ash.reader.infrastructure.translation.TranslationProviderType
 import me.ash.reader.ui.ext.restoreConfigurationPreferences
 import me.ash.reader.ui.ext.validateConfigurationPreferencesJSONString
@@ -54,22 +56,55 @@ internal suspend fun ConfigurationBackupService.applyPreparedRestore(
     val backup = prepared.backup
     val secrets = prepared.secrets
 
-    val feedIdMap = restoreSubscriptions(backup.subscriptions, targetAccountId)
-    restoreAccountSettings(prepared.accountSettings, targetAccountId)
+    val accountId = targetAccountId ?: accountService.getCurrentAccountId()
 
-    val websiteRuleCount = websiteRuleRepository.restoreBackup(prepared.websiteRulesJson)
-    // 正常导入合并来源映射；失败补偿恢复完整快照，删除本次失败写入的新绑定。
-    val jsonRuleCount = if (jsonRulesSnapshot == null) jsonRuleRepository.restoreBackup(prepared.jsonRulesJson, feedIdMap)
-        else jsonRuleRepository.restoreBackup(jsonRulesSnapshot)
-    val filterRuleCount = articleFilterRepository.restoreBackup(prepared.filterRulesJson, feedIdMap)
-    websiteParsePreferenceRepository.restoreBackup(prepared.websitePreferencesJson, feedIdMap)
-    rssHubSettingsRepository.restoreBackup(prepared.rssHubSettings)
-    rssHubSubscriptionRepository.restoreMappings(backup.rssHubSourceUrls, feedIdMap)
-    rssHubSubscriptionRepository.restoreDescriptors(
-        backup.rssHubSubscriptions.mapValues { (_, descriptor) -> descriptor.toDescriptor() },
-        feedIdMap,
+    val feedIdMap =
+        syncMutations.captureLibraryMutation(accountId) {
+            restoreSubscriptions(backup.subscriptions, accountId)
+        }
+    restoreAccountSettings(prepared.accountSettings, accountId)
+
+    val websiteRuleCount =
+        syncMutations.captureWebsiteRulesMutation(
+            accountId = accountId,
+            store = LocalConfigStore(websiteRuleRepository::listSyncRules) { websiteRuleRepository.replaceSyncRules(it) },
+        ) {
+            websiteRuleRepository.restoreBackup(prepared.websiteRulesJson)
+        }
+    val jsonRuleCount =
+        syncMutations.captureJsonRulesMutation(
+            accountId = accountId,
+            store = LocalConfigStore(jsonRuleRepository::listSyncRules) { jsonRuleRepository.replaceSyncRules(it) },
+        ) {
+            if (jsonRulesSnapshot == null) jsonRuleRepository.restoreBackup(prepared.jsonRulesJson, feedIdMap)
+            else jsonRuleRepository.restoreBackup(jsonRulesSnapshot)
+        }
+    val filterRuleCount =
+        syncMutations.captureFilterRulesMutation(
+            accountId = accountId,
+            store = LocalConfigStore(articleFilterRepository::getAll) { articleFilterRepository.replaceRules(it) },
+        ) {
+            articleFilterRepository.restoreBackup(prepared.filterRulesJson, feedIdMap)
+        }
+    restoreSyncPreferences(accountId, prepared, feedIdMap)
+    restoreSyncSubscriptionSources(accountId, backup, feedIdMap)
+
+    restoreApplicationSettings(prepared)
+
+    return ConfigurationRestoreResult(
+        restoredGroups = backup.subscriptions.groups.size,
+        restoredSubscriptions = feedIdMap.size,
+        restoredWebsiteRules = websiteRuleCount,
+        restoredJsonRules = jsonRuleCount,
+        restoredFilterRules = filterRuleCount,
+        restoredSecrets = secrets != null,
     )
+}
 
+/** 共享规则和来源提交后，按原顺序恢复翻译、AI、版本扩展和应用偏好。 */
+private suspend fun ConfigurationBackupService.restoreApplicationSettings(prepared: PreparedConfigurationRestore) {
+    val backup = prepared.backup
+    val secrets = prepared.secrets
     val translationKeys =
         secrets?.translationApiKeys.orEmpty().mapNotNull { (name, value) ->
             runCatching { TranslationProviderType.valueOf(name) }.getOrNull()?.let { it to value }
@@ -90,15 +125,75 @@ internal suspend fun ConfigurationBackupService.applyPreparedRestore(
         replaceSecrets = secrets != null,
     )
     prepared.preferencesJson.restoreConfigurationPreferences(context)
+}
 
-    return ConfigurationRestoreResult(
-        restoredGroups = backup.subscriptions.groups.size,
-        restoredSubscriptions = feedIdMap.size,
-        restoredWebsiteRules = websiteRuleCount,
-        restoredJsonRules = jsonRuleCount,
-        restoredFilterRules = filterRuleCount,
-        restoredSecrets = secrets != null,
-    )
+/** 解析偏好按映射后的来源身份入账，不把旧设备的本地 ID 写入操作。 */
+private suspend fun ConfigurationBackupService.restoreSyncPreferences(
+    accountId: Int, prepared: PreparedConfigurationRestore, feedIdMap: Map<String, String>,
+) {
+    val websitePreferenceFeedIds =
+        websiteParsePreferenceRepository.mappedBackupFeedIds(
+            prepared.websitePreferencesJson,
+            feedIdMap,
+        )
+    syncMutations.captureWebsiteParsePreferencesMutation(
+        accountId = accountId,
+        store = LocalFeedConfigStore(
+            feedIds = websitePreferenceFeedIds,
+            read = { websiteParsePreferenceRepository.listUserSyncStates(websitePreferenceFeedIds) },
+            replace = { states ->
+                websitePreferenceFeedIds.forEach { feedId ->
+                    websiteParsePreferenceRepository.applyUserSyncState(
+                        feedId,
+                        states[feedId],
+                    )
+                }
+            },
+        ),
+    ) {
+        websiteParsePreferenceRepository.restoreBackup(
+            prepared.websitePreferencesJson,
+            feedIdMap,
+        )
+    }
+    syncMutations.captureRssHubSettingsMutation(
+        accountId = accountId,
+        store = LocalConfigStore(rssHubSettingsRepository::current) { rssHubSettingsRepository.replaceSyncSettings(it) },
+    ) {
+        rssHubSettingsRepository.restoreBackup(prepared.rssHubSettings)
+    }
+}
+
+/** 恢复 RSSHub 逻辑来源；失败时连同恢复前的实例描述一起还原。 */
+private suspend fun ConfigurationBackupService.restoreSyncSubscriptionSources(
+    accountId: Int, backup: ConfigurationBackup, feedIdMap: Map<String, String>,
+) {
+    val rssHubSourceFeedIds =
+        (backup.rssHubSourceUrls.keys + backup.rssHubSubscriptions.keys).mapNotNullTo(linkedSetOf()) { feedIdMap[it] }
+    val previousRssHubDescriptors = rssHubSubscriptionRepository.exportDescriptors(rssHubSourceFeedIds)
+    syncMutations.captureRssHubSubscriptionSourcesMutation(
+        accountId = accountId,
+        store = LocalFeedConfigStore(
+            feedIds = rssHubSourceFeedIds,
+            read = { rssHubSubscriptionRepository.listSyncSources(rssHubSourceFeedIds) },
+            replace = { states ->
+                rssHubSourceFeedIds.forEach { feedId ->
+                    val previous = previousRssHubDescriptors[feedId]
+                    if (previous != null && previous.originalInput == states[feedId]) {
+                        rssHubSubscriptionRepository.record(feedId, previous)
+                    } else {
+                        rssHubSubscriptionRepository.replaceSyncSource(feedId, states[feedId])
+                    }
+                }
+            },
+        ),
+    ) {
+        rssHubSubscriptionRepository.restoreMappings(backup.rssHubSourceUrls, feedIdMap)
+        rssHubSubscriptionRepository.restoreDescriptors(
+            backup.rssHubSubscriptions.mapValues { (_, descriptor) -> descriptor.toDescriptor() },
+            feedIdMap,
+        )
+    }
 }
 
 internal fun ConfigurationBackupService.decodeAndValidateEnvelope(content: String): ConfigurationBackup {

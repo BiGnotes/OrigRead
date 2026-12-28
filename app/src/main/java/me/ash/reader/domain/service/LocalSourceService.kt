@@ -9,10 +9,12 @@ import me.ash.reader.domain.model.feed.normalizeRssReadingMode
 import me.ash.reader.domain.repository.ArticleDao
 import me.ash.reader.domain.repository.FeedDao
 import me.ash.reader.infrastructure.backup.webdav.ConfigurationChangeNotifier
+import me.ash.reader.infrastructure.json.JsonRebindRequest
 import me.ash.reader.infrastructure.json.JsonSourceHelper
 import me.ash.reader.infrastructure.rss.RssHelper
 import me.ash.reader.infrastructure.rss.RssHttpCache
 import me.ash.reader.infrastructure.rss.RssHttpCacheDao
+import me.ash.reader.infrastructure.rsshub.RssHubSubscriptionDescriptor
 import me.ash.reader.infrastructure.rsshub.RssHubResolver
 import me.ash.reader.infrastructure.rsshub.RssHubSubscriptionRepository
 import me.ash.reader.infrastructure.website.WebsiteHelper
@@ -39,6 +41,7 @@ class LocalSourceService @Inject constructor(
         val failure: Exception? = null,
         val pendingCache: RssHttpCache? = null,
         /** 本次网站响应选中的范围规则；其他来源与无需清理的网站为 null。 */
+        val resolvedSubscription: RssHubSubscriptionDescriptor? = null,
         val websiteCleanupRule: WebsiteRule? = null,
     )
 
@@ -46,15 +49,19 @@ class LocalSourceService @Inject constructor(
     fun bindJsonSubscription(feedId: String, sourcePageUrl: String, result: me.ash.reader.infrastructure.json.JsonSourceProbeResult) =
         jsonSourceHelper.bindSubscription(feedId, sourcePageUrl, result)
 
-    /** 修复只更新经过用户确认的已有 JSON 来源，不经普通重复订阅入口改写绑定。 */
-    suspend fun rebindJsonSubscription(request: me.ash.reader.infrastructure.json.JsonRebindRequest) {
-        val current = requireNotNull(feedDao.queryById(request.feed.id)) { "JSON 来源已不存在" }
-        require(current.accountId == request.feed.accountId && current.sourceType == SourceType.JSON) {
-            "JSON 来源归属或类型已改变"
-        }
-        require(current.url == request.feed.url) { "JSON 来源地址已改变，请重新打开来源设置" }
-        jsonSourceHelper.replaceSubscription(request) {
-            check(feedDao.updateSourceUrl(current.id, request.probe.endpointUrl) == 1) { "JSON 来源已不存在" }
+    /** 先等待同源抓取和旧绑定恢复结束，再进入投影屏障；提交前在原 Room 线程检查真实来源。 */
+    internal suspend fun rebindJsonSubscription(request: JsonRebindRequest, capture: suspend (suspend () -> Unit) -> Unit) {
+        jsonSourceHelper.withSubscriptionLock(request.feed.id) {
+            capture {
+                val current = requireNotNull(feedDao.queryById(request.feed.id)) { "JSON 来源已不存在" }
+                require(current.accountId == request.feed.accountId && current.sourceType == SourceType.JSON) {
+                    "JSON 来源归属或类型已改变"
+                }
+                require(current.url == request.feed.url) { "JSON 来源地址已改变，请重新打开来源设置" }
+                jsonSourceHelper.replaceLocked(request) {
+                    check(feedDao.updateSourceUrl(current.id, request.probe.endpointUrl) == 1) { "JSON 来源已不存在" }
+                }
+            }
         }
         ConfigurationChangeNotifier.notifyChanged("json_subscription")
     }
@@ -65,7 +72,9 @@ class LocalSourceService @Inject constructor(
     suspend fun fetch(feed: Feed, preDate: Date = Date()): FeedWithArticle =
         when (feed.sourceType) {
             SourceType.RSS -> fetchRss(feed, preDate)
-            SourceType.WEBSITE -> fetchWebsiteWithRssRecovery(feed, preDate).feedWithArticle
+            SourceType.WEBSITE -> fetchWebsiteWithRssRecovery(feed, preDate).feedWithArticle.also {
+                if (it.feed.sourceType != feed.sourceType) feedDao.update(it.feed.copy(isNotification = feed.isNotification))
+            }
             SourceType.JSON -> jsonSourceHelper.fetch(feed, preDate)
         }
 
@@ -80,6 +89,11 @@ class LocalSourceService @Inject constructor(
     private suspend fun fetchRss(feed: Feed, preDate: Date): FeedWithArticle {
         val result = fetchRssForSync(feed, preDate)
         result.failure?.let { throw it }
+        // 单次抓取没有后续批量提交阶段，直接应用已确认的实例变更。
+        result.resolvedSubscription?.let {
+            feedDao.update(result.feedWithArticle.feed.copy(isNotification = feed.isNotification))
+            rssHubSubscriptionRepository.recordResolvedSubscription(feed.id, it)
+        }
         return result.feedWithArticle
     }
 
@@ -95,17 +109,17 @@ class LocalSourceService @Inject constructor(
 
         var effectiveFeed = feed
         var articles = queried.articles
-        var recoveredSuccessfully = false
+        var resolved: RssHubSubscriptionDescriptor? = null
         if (articles.isEmpty() && !queried.successful) {
             recoverRssHubFeed(feed, preDate)?.let { recovered ->
-                effectiveFeed = recovered.feed
-                articles = recovered.articles
-                recoveredSuccessfully = true
+                effectiveFeed = recovered.feedWithArticle.feed
+                articles = recovered.feedWithArticle.articles
+                resolved = recovered.resolvedSubscription
             }
         }
 
         // 抓取只返回待提交缓存；文章入库事务成功后才允许使用这次响应的 validator。
-        val pendingCache = if (queried.successful || recoveredSuccessfully) {
+        val pendingCache = if (queried.successful || resolved != null) {
                 RssHttpCache(
                     feedId = feed.id,
                     feedUrl = effectiveFeed.url,
@@ -115,8 +129,9 @@ class LocalSourceService @Inject constructor(
                 )
         } else null
         return SyncFetchResult(
-            failure = queried.failure.takeIf { !queried.successful && !recoveredSuccessfully },
+            failure = queried.failure.takeIf { !queried.successful && resolved == null },
             pendingCache = pendingCache,
+            resolvedSubscription = resolved,
             feedWithArticle =
                 FeedWithArticle(
                     feed = effectiveFeed.copy(
@@ -141,7 +156,7 @@ class LocalSourceService @Inject constructor(
         rssHubSubscriptionRepository.descriptor(feed.id) != null
 
     /** 已固定的 RSSHub 地址失效时按 logical route 重选实例；旧版只有 sourceUrl 时仍兼容 Radar 重匹配。 */
-    private suspend fun recoverRssHubFeed(feed: Feed, preDate: Date): FeedWithArticle? {
+    private suspend fun recoverRssHubFeed(feed: Feed, preDate: Date): SyncFetchResult? {
         val descriptor =
             rssHubSubscriptionRepository.descriptor(feed.id)
                 ?: return null
@@ -163,14 +178,10 @@ class LocalSourceService @Inject constructor(
             url = recoveredUrl,
             name = feed.name.ifBlank { recovered.feed?.title?.takeIf(String::isNotBlank) ?: feed.name },
         )
-        if (recoveredFeed != feed) feedDao.update(recoveredFeed)
-        rssHubSubscriptionRepository.recordResolvedSubscription(
-            feed.id,
-            descriptor.copy(
-                routePath = recovered.routePath ?: descriptor.routePath,
-                lastResolvedInstance = recovered.instanceBaseUrl ?: descriptor.lastResolvedInstance,
-                lastResolvedUrl = recoveredUrl,
-            ),
+        val resolved = descriptor.copy(
+            routePath = recovered.routePath ?: descriptor.routePath,
+            lastResolvedInstance = recovered.instanceBaseUrl ?: descriptor.lastResolvedInstance,
+            lastResolvedUrl = recoveredUrl,
         )
         val articles =
             rssHelper.buildArticlesFromSyndEntries(
@@ -179,7 +190,7 @@ class LocalSourceService @Inject constructor(
                 entries = requireNotNull(recovered.feed).entries,
                 preDate = preDate,
             )
-        return FeedWithArticle(feed = recoveredFeed, articles = articles)
+        return SyncFetchResult(FeedWithArticle(recoveredFeed, articles), resolvedSubscription = resolved)
     }
 
     /** 抓取普通网站文章列表，并复用原有通知与入库链路。 */
@@ -237,7 +248,6 @@ class LocalSourceService @Inject constructor(
                 preDate = preDate,
             )
 
-        feedDao.update(recoveredFeed)
         return FeedWithArticle(
             feed = recoveredFeed.copy(isNotification = feed.isNotification && articles.isNotEmpty()),
             articles = articles,

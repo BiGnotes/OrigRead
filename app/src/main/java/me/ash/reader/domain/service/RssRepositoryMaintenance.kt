@@ -37,6 +37,17 @@ internal suspend fun ArticleDao.markReadSelection(selection: ReadSelection) {
     }
 }
 
+/** 捕获与写入使用同一范围和优先级，已在目标状态的文章不生成同步操作。 */
+internal suspend fun ArticleDao.changedReadIds(selection: ReadSelection): List<String> = with(selection) {
+    val cutoff = before ?: Date(Long.MAX_VALUE)
+    when {
+        groupId != null -> queryIdsForReadChangeByGroupId(accountId, groupId, isUnread, cutoff)
+        feedId != null -> queryIdsForReadChangeByFeedId(accountId, feedId, isUnread, cutoff)
+        articleId != null -> queryIdsForReadChangeByIds(accountId, listOf(articleId), isUnread)
+        else -> queryIdsForReadChange(accountId, isUnread, cutoff)
+    }
+}
+
 /** 基类旧入口的初始保存流程；本地和 Google Reader 的具体实现独立覆盖此入口。 */
 internal suspend fun AbstractRssRepository.subscribeInitialRss(request: SubscriptionRequest) =
     withSubscriptionLock(request.accountId) {

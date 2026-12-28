@@ -15,7 +15,15 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.launch
+import me.ash.reader.infrastructure.di.ApplicationScope
+import me.ash.reader.infrastructure.db.AndroidDatabase
 
+/** 跨端同步和过滤器共用的本地文档键。 */
+private const val FILTER_STATE_KEY = "article-filter.rules"
+/** 只保留最近的本机过滤命中历史。 */
 private const val ARTICLE_FILTER_HISTORY_LIMIT = 200
 
 @Serializable
@@ -68,11 +76,16 @@ private data class ArticleFilterHistoryBundle(
     val entries: List<FilteredArticleRecord> = emptyList(),
 )
 
-/** 使用独立 JSON 文件保存文章过滤规则与轻量统计，不引入数据库迁移。 */
+/** 规则与同步 Outbox 共用阅读数据库；旧文件仅首次迁入，历史记录仍保存在本机。 */
 @Singleton
 class ArticleFilterRepository @Inject constructor(
     @ApplicationContext private val context: Context,
+    database: AndroidDatabase? = null,
 ) {
+    private val liveDatabase = database
+    // 冻结转换只读取当前 cut 的副本，普通业务调用继续访问自身数据库。
+    private val database get() = liveDatabase?.let { me.ash.reader.infrastructure.sync.core.SyncFrozenSourceContext.database(it) }
+
     private val json = Json {
         ignoreUnknownKeys = true
         prettyPrint = true
@@ -85,9 +98,13 @@ class ArticleFilterRepository @Inject constructor(
     private val historyFile
         get() = context.filesDir.resolve("article-filter-history.json")
 
-    /** 规则读取频率远高于写入频率；启动时加载一次，后续读操作只访问内存。 */
+    /** 文件模式保留内存快照；数据库模式读取事务内状态，匹配器缓存只在提交后刷新。 */
     @Volatile
-    private var cachedBundle = load()
+    private var legacyBundle = load()
+
+    private var cachedBundle: ArticleFilterRuleBundle
+        get() = if (database == null) legacyBundle else readDatabaseBundle() ?: error("Missing article filter configuration")
+        set(value) { legacyBundle = value }
 
     @Volatile
     private var cachedCompiledRules = ArticleFilterMatcher.compile(cachedBundle.rules)
@@ -116,11 +133,30 @@ class ArticleFilterRepository @Inject constructor(
         update(cachedBundle.copy(hideDuplicates = enabled))
     }
 
+    /** 快照期间订阅由可见性 DAO 挂起；不要在 Room 失效回调线程直接读取被围栏保护的业务表。 */
+    @Inject
+    internal fun observeCommittedRules(@ApplicationScope scope: CoroutineScope) {
+        val store = requireNotNull(liveDatabase)
+        scope.launch {
+            store.localConfigStateDao().observe(FILTER_STATE_KEY).distinctUntilChanged().collect { raw ->
+                val bundle = json.decodeFromString<ArticleFilterRuleBundle>(requireNotNull(raw))
+                if (bundle.rules != mutableRulesFlow.value) {
+                    cachedCompiledRules = ArticleFilterMatcher.compile(bundle.rules)
+                    mutableRulesFlow.value = immutableRules(bundle.rules)
+                }
+                if (bundle.hideDuplicates != mutableHideDuplicatesFlow.value) {
+                    mutableHideDuplicatesFlow.value = bundle.hideDuplicates
+                }
+            }
+        }
+    }
+
     @Synchronized
     fun getAll(): List<ArticleFilterRule> = cachedBundle.rules
 
-    @Synchronized
-    internal fun getCompiledRules(): List<CompiledFilterRule> = cachedCompiledRules
+    internal fun getCompiledRules(): List<CompiledFilterRule> =
+        if (database?.openHelper?.writableDatabase?.inTransaction() == true)
+            ArticleFilterMatcher.compile(cachedBundle.rules) else cachedCompiledRules
 
     @Synchronized
     fun getByFeed(feedId: String): List<ArticleFilterRule> =
@@ -133,13 +169,12 @@ class ArticleFilterRepository @Inject constructor(
     fun getFilteredArticles(): List<FilteredArticleRecord> = cachedHistory.entries
 
     /** 新增规则；普通关键词按忽略大小写去重，正则按原表达式去重。 */
-    @Synchronized
     fun add(
         keyword: String,
         feedId: String? = null,
         feedName: String? = null,
         type: ArticleFilterRuleType = ArticleFilterRuleType.KEYWORD,
-    ) {
+    ): Unit = withRuleTransaction {
         validatePattern(keyword, type)
         val bundle = cachedBundle.copy(
             rules = normalize(
@@ -155,8 +190,7 @@ class ArticleFilterRepository @Inject constructor(
         update(bundle)
     }
 
-    @Synchronized
-    fun setEnabled(rule: ArticleFilterRule, enabled: Boolean) {
+    fun setEnabled(rule: ArticleFilterRule, enabled: Boolean): Unit = withRuleTransaction {
         update(
             cachedBundle.copy(
                 rules = cachedBundle.rules.map {
@@ -166,14 +200,19 @@ class ArticleFilterRepository @Inject constructor(
         )
     }
 
-    @Synchronized
-    fun delete(rule: ArticleFilterRule) {
+    fun upsert(rule: ArticleFilterRule): Unit = withRuleTransaction {
+        validatePattern(rule.keyword, rule.type)
+        val remaining = cachedBundle.rules.filterNot { it.id == rule.id }
+        val merged = normalize(remaining + rule)
+        update(cachedBundle.copy(rules = merged))
+    }
+
+    fun delete(rule: ArticleFilterRule): Unit = withRuleTransaction {
         update(cachedBundle.copy(rules = cachedBundle.rules.filterNot { it.id == rule.id }))
     }
 
-    @Synchronized
-    fun recordFilteredArticles(records: List<FilteredArticleRecord>) {
-        if (records.isEmpty()) return
+    fun recordFilteredArticles(records: List<FilteredArticleRecord>): Unit = withRuleTransaction {
+        if (records.isEmpty()) return@withRuleTransaction
         update(
             cachedBundle.copy(
                 stats = cachedBundle.stats.copy(
@@ -193,27 +232,38 @@ class ArticleFilterRepository @Inject constructor(
         cachedHistory = history
     }
 
-    @Synchronized
-    fun deleteByFeed(feedId: String) {
+    /** 整组删除和孤儿修复按文档提交一次，保留现有统计且不重写未变化的规则。 */
+    internal fun deleteByFeeds(feedIds: Set<String>): Unit = withRuleTransaction {
+        val before = cachedBundle
+        val retained = before.rules.filterNot { it.feedId != null && it.feedId in feedIds }
+        if (retained.size != before.rules.size) update(before.copy(rules = retained))
+    }
+
+    fun deleteByFeed(feedId: String): Unit = withRuleTransaction {
         update(cachedBundle.copy(rules = cachedBundle.rules.filterNot { it.feedId == feedId }))
     }
 
-    @Synchronized
     fun exportRules(): String = json.encodeToString(cachedBundle)
 
     /** 导入时校验版本、表达式与重复项，保留本机已有过滤统计。 */
-    @Synchronized
-    fun importRules(content: String): Int {
+    fun importRules(content: String): Int = withRuleTransaction {
         val incoming = json.decodeFromString<ArticleFilterRuleBundle>(content)
         require(incoming.schemaVersion == 1) { "Unsupported filter rule version: ${incoming.schemaVersion}" }
         incoming.rules.forEach { validatePattern(it.keyword, it.type) }
         val merged = normalize(cachedBundle.rules + incoming.rules)
         update(cachedBundle.copy(rules = merged))
-        return incoming.rules.size
+        incoming.rules.size
+    }
+
+    /** Sync Snapshot/Rebase uses exact replacement; local statistics remain device-local. */
+    fun replaceRules(rules: List<ArticleFilterRule>): Int = withRuleTransaction {
+        rules.forEach { validatePattern(it.keyword, it.type) }
+        val normalized = normalize(rules)
+        update(cachedBundle.copy(rules = normalized))
+        normalized.size
     }
 
     /** 仅校验完整配置备份中的过滤规则。 */
-    @Synchronized
     fun validateBackup(content: String) {
         val incoming = json.decodeFromString<ArticleFilterRuleBundle>(content)
         require(incoming.schemaVersion == 1) {
@@ -225,8 +275,7 @@ class ArticleFilterRepository @Inject constructor(
     /**
      * 恢复完整备份中的过滤规则和统计，并把旧设备的 feedId 映射到当前账户实际 feedId。
      */
-    @Synchronized
-    fun restoreBackup(content: String, feedIdMap: Map<String, String>): Int {
+    fun restoreBackup(content: String, feedIdMap: Map<String, String>): Int = withRuleTransaction {
         val incoming = json.decodeFromString<ArticleFilterRuleBundle>(content)
         require(incoming.schemaVersion == 1) {
             "Unsupported filter rule version: ${incoming.schemaVersion}"
@@ -241,7 +290,7 @@ class ArticleFilterRepository @Inject constructor(
                 }
             }
         update(incoming.copy(rules = normalize(restoredRules)))
-        return restoredRules.size
+        restoredRules.size
     }
 
     @Synchronized
@@ -269,19 +318,39 @@ class ArticleFilterRepository @Inject constructor(
         val hideDuplicatesChanged = cachedBundle.hideDuplicates != snapshot.hideDuplicates
         write(snapshot)
         cachedBundle = snapshot
-        cachedCompiledRules = ArticleFilterMatcher.compile(snapshot.rules)
+        if (database == null) cachedCompiledRules = ArticleFilterMatcher.compile(snapshot.rules)
         if (hideDuplicatesChanged) {
             mutableHideDuplicatesFlow.value = snapshot.hideDuplicates
         }
-        if (rulesChanged) {
-            mutableRulesFlow.value = snapshot.rules
-            ConfigurationChangeNotifier.notifyChanged("article_filter_rules")
-        }
+        if (rulesChanged && database == null) mutableRulesFlow.value = snapshot.rules
+        if (rulesChanged) ConfigurationChangeNotifier.notifyChanged("article_filter_rules")
     }
 
     @Synchronized
     private fun write(bundle: ArticleFilterRuleBundle) {
-        AtomicJsonFileStore.writeAtomicText(ruleFile, json.encodeToString(bundle))
+        val content = json.encodeToString(bundle)
+        val store = database
+        if (store == null) AtomicJsonFileStore.writeAtomicText(ruleFile, content)
+        else store.openHelper.writableDatabase.execSQL(
+            "INSERT OR REPLACE INTO local_config_state (`key`,value) VALUES(?,?)", arrayOf(FILTER_STATE_KEY, content))
+    }
+
+    private fun readDatabaseBundle(): ArticleFilterRuleBundle? =
+        database?.openHelper?.writableDatabase?.query("SELECT value FROM local_config_state WHERE `key`=?", arrayOf(FILTER_STATE_KEY))?.use {
+            if (it.moveToFirst()) json.decodeFromString<ArticleFilterRuleBundle>(it.getString(0)) else null
+        }
+
+    private fun <T> withRuleTransaction(block: () -> T): T {
+        val store = database ?: return synchronized(this, block)
+        val connection = store.openHelper.writableDatabase
+        connection.beginTransaction()
+        return try {
+            block().also { connection.setTransactionSuccessful() }
+        } finally {
+            connection.endTransaction()
+            // Nested remote apply/Outbox transactions publish only after their outer commit.
+            store.invalidationTracker.refreshVersionsAsync()
+        }
     }
 
     @Synchronized
@@ -289,9 +358,17 @@ class ArticleFilterRepository @Inject constructor(
         AtomicJsonFileStore.writeAtomicText(historyFile, json.encodeToString(bundle))
     }
 
+    /** 兼容旧版仅包含 keyword/feedId/enabled 的规则文件。 */
+    private fun load(): ArticleFilterRuleBundle {
+        readDatabaseBundle()?.let { return it }
+        val snapshot = loadLegacyRules()
+        if (database != null) write(snapshot)
+        return snapshot
+    }
+
     /** 兼容旧版规则；损坏文件保留现场并阻止后续空配置覆盖。 */
     @Synchronized
-    private fun load(): ArticleFilterRuleBundle {
+    private fun loadLegacyRules(): ArticleFilterRuleBundle {
         if (!ruleFile.exists()) return ArticleFilterRuleBundle()
         try {
             val bundle = json.decodeFromString<ArticleFilterRuleBundle>(ruleFile.readText())

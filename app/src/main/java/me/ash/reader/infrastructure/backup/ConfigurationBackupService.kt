@@ -22,6 +22,8 @@ import me.ash.reader.infrastructure.filter.ArticleFilterRepository
 import me.ash.reader.infrastructure.json.JsonRuleRepository
 import me.ash.reader.infrastructure.rsshub.RssHubSettingsRepository
 import me.ash.reader.infrastructure.rsshub.RssHubSubscriptionRepository
+import me.ash.reader.infrastructure.sync.core.LibrarySyncMutationCapture
+import me.ash.reader.infrastructure.translation.TranslationSettings
 import me.ash.reader.infrastructure.translation.TranslationSettingsRepository
 import me.ash.reader.infrastructure.website.WebsiteParsePreferenceRepository
 import me.ash.reader.infrastructure.website.WebsiteRuleRepository
@@ -50,6 +52,7 @@ class ConfigurationBackupService @Inject constructor(
     internal val translationSettingsRepository: TranslationSettingsRepository,
     internal val aiSettingsRepository: AiSettingsRepository,
     internal val editionBackupExtension: EditionConfigurationBackupExtension,
+    internal val syncMutations: LibrarySyncMutationCapture,
 ) {
     internal val json = Json {
         ignoreUnknownKeys = true
@@ -127,7 +130,9 @@ class ConfigurationBackupService @Inject constructor(
                     runCatching {
                         val rollbackPrepared = prepareRestore(rollback.configurationBackupJson, rollback.password)
                         applyPreparedRestore(rollbackPrepared, rollback.jsonRulesSnapshot, accountId)
-                        restoreTargetRoomRollbackSnapshot(rollback)
+                        syncMutations.captureLibraryMutation(accountId) {
+                            restoreTargetRoomRollbackSnapshot(rollback)
+                        }
                     }.exceptionOrNull()?.let(restoreError::addSuppressed)
                 }
                 throw restoreError

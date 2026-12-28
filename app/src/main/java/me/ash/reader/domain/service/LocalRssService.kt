@@ -1,25 +1,20 @@
 package me.ash.reader.domain.service
 
+import me.ash.reader.infrastructure.sync.core.LocalFeedConfigStore
+import me.ash.reader.infrastructure.sync.core.LocalConfigStore
 import android.content.Context
 import androidx.work.ListenableWorker
 import androidx.work.WorkManager
 import com.rometools.rome.feed.synd.SyndFeed
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.util.Date
-import java.util.UUID
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.CoroutineDispatcher
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.supervisorScope
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
 import me.ash.reader.domain.data.SyncLogger
-import me.ash.reader.domain.model.account.AccountType
 import me.ash.reader.domain.model.feed.Feed
 import me.ash.reader.domain.model.feed.SourceType
+import me.ash.reader.domain.model.group.Group
 import me.ash.reader.domain.repository.ArticleDao
 import me.ash.reader.domain.repository.FeedDao
 import me.ash.reader.domain.repository.GroupDao
@@ -28,17 +23,18 @@ import me.ash.reader.infrastructure.android.NotificationHelper
 import me.ash.reader.infrastructure.di.DefaultDispatcher
 import me.ash.reader.infrastructure.di.IODispatcher
 import me.ash.reader.infrastructure.filter.ArticleFilterEngine
+import me.ash.reader.infrastructure.filter.ArticleFilterRepository
 import me.ash.reader.infrastructure.rss.RssHelper
 import me.ash.reader.infrastructure.rss.RssHttpCache
 import me.ash.reader.infrastructure.rss.RssHttpCacheDao
-import me.ash.reader.infrastructure.rsshub.RssHubSubscriptionDescriptor
 import me.ash.reader.infrastructure.rsshub.RssHubSubscriptionRepository
+import me.ash.reader.infrastructure.sync.core.LibrarySyncMutationCapture
+import me.ash.reader.infrastructure.sync.core.SyncLibrarySelection
 import me.ash.reader.infrastructure.website.WebsiteHelper
-import me.ash.reader.ui.ext.decodeHTML
-import me.ash.reader.ui.ext.spacerDollar
-import timber.log.Timber
+import me.ash.reader.infrastructure.website.WebsiteParsePreferenceRepository
 
-private const val TAG = "LocalRssService"
+/** 分批查询变更文章，为 SQLite 绑定参数预留空间。 */
+private const val READ_CHANGE_BATCH_SIZE = 500
 
 data class WebsiteReparseResult(
     val fetchedCount: Int,
@@ -65,7 +61,10 @@ constructor(
     internal val syncLogger: SyncLogger,
     internal val rssHubSubscriptionRepository: RssHubSubscriptionRepository,
     internal val localSubscriptionDao: LocalSubscriptionDao,
+    private val articleFilterRepository: ArticleFilterRepository,
+    internal val websiteParsePreferenceRepository: WebsiteParsePreferenceRepository,
     private val rssHttpCacheDao: RssHttpCacheDao,
+    internal val syncMutations: LibrarySyncMutationCapture,
 ) :
     AbstractRssRepository(
         articleDao,
@@ -78,6 +77,65 @@ constructor(
         defaultDispatcher,
         accountService,
     ) {
+
+    override suspend fun <T> withLibraryMutation(accountId: Int, scope: SyncLibrarySelection, block: suspend () -> T): T =
+        syncMutations.captureLibraryMutation(accountId, scope, block)
+
+    override suspend fun markAsRead(
+        groupId: String?,
+        feedId: String?,
+        articleId: String?,
+        before: Date?,
+        isUnread: Boolean,
+    ) {
+        val selection = ReadSelection(accountService.getCurrentAccountId(), groupId, feedId, articleId, before, isUnread)
+        syncMutations.captureArticleField(
+            accountId = selection.accountId,
+            field = LibrarySyncMutationCapture.ArticleField(
+                name = "isUnread", value = isUnread,
+                changedArticleIds = { articleDao.changedReadIds(selection) },
+            ),
+            mutate = { articleDao.markReadSelection(selection) },
+        )
+    }
+
+    override suspend fun batchMarkAsRead(
+        articleIds: Set<String>,
+        isUnread: Boolean,
+        accountId: Int,
+    ) {
+        val chunks = articleIds.chunked(READ_CHANGE_BATCH_SIZE)
+        syncMutations.captureArticleField(
+            accountId = accountId,
+            field = LibrarySyncMutationCapture.ArticleField(
+                name = "isUnread", value = isUnread,
+                changedArticleIds = {
+                    chunks.flatMap { chunk ->
+                        articleDao.queryIdsForReadChangeByIds(accountId, chunk, isUnread)
+                    }
+                },
+            ),
+            mutate = {
+                chunks.forEach { chunk ->
+                    articleDao.markAsReadByIdSet(accountId, chunk.toSet(), isUnread)
+                }
+            },
+        )
+    }
+
+    override suspend fun markAsStarred(account: me.ash.reader.domain.model.account.Account, articleId: String, isStarred: Boolean) {
+        val accountId = requireNotNull(account.id)
+        syncMutations.captureArticleField(
+            accountId = accountId,
+            field = LibrarySyncMutationCapture.ArticleField(
+                name = "isStarred", value = isStarred,
+                changedArticleIds = {
+                    articleDao.queryIdsForStarredChangeByIds(accountId, listOf(articleId), isStarred)
+                },
+            ),
+            mutate = { articleDao.markAsStarredByArticleId(accountId, articleId, isStarred) },
+        )
+    }
 
     /** 公共仓库旧入口立即捕获账户，后续保存只使用固定请求中的账户。 */
     override suspend fun subscribe(
@@ -102,7 +160,68 @@ constructor(
     override suspend fun deleteFeed(feed: Feed, onlyDeleteNoStarred: Boolean?) {
         super.deleteFeed(feed, onlyDeleteNoStarred)
         if (feedDao.queryById(feed.id) == null) {
-            rssHubSubscriptionRepository.remove(feed.id)
+            cleanupDeletedFeedSidecars(
+                accountId = feed.accountId,
+                feedIds = setOf(feed.id),
+            )
+        }
+    }
+
+    override suspend fun deleteGroup(group: Group, onlyDeleteNoStarred: Boolean?) {
+        val feeds = feedDao.queryByGroupId(group.accountId, group.id)
+        super.deleteGroup(group, onlyDeleteNoStarred)
+        if (groupDao.queryById(group.id) != null || feeds.isEmpty()) return
+
+        cleanupDeletedFeedSidecars(
+            accountId = group.accountId,
+            feedIds = feeds.mapTo(linkedSetOf(), Feed::id),
+        )
+    }
+
+    private suspend fun cleanupDeletedFeedSidecars(
+        accountId: Int,
+        feedIds: Set<String>,
+    ) {
+        if (feedIds.isEmpty()) return
+
+        syncMutations.captureFilterRulesMutation(
+            accountId = accountId,
+            store = LocalConfigStore(articleFilterRepository::getAll) { articleFilterRepository.replaceRules(it) },
+        ) {
+            articleFilterRepository.deleteByFeeds(feedIds)
+        }
+
+        syncMutations.captureWebsiteParsePreferencesMutation(
+            accountId = accountId,
+            store = LocalFeedConfigStore(
+                feedIds = feedIds,
+                read = { websiteParsePreferenceRepository.listUserSyncStates(feedIds) },
+                replace = { states ->
+                    states.forEach { (feedId, state) ->
+                        websiteParsePreferenceRepository.applyUserSyncState(feedId, state)
+                    }
+                },
+            ),
+        ) {
+            websiteParsePreferenceRepository.clearUserChoices(feedIds)
+        }
+        // Feed lifetime has ended locally. Tombstone the syncable user fields first, then
+        // remove the device-local automatic detector cache that must never be synchronized.
+        websiteParsePreferenceRepository.deleteFeeds(feedIds)
+
+        syncMutations.captureRssHubSubscriptionSourcesMutation(
+            accountId = accountId,
+            store = LocalFeedConfigStore(
+                feedIds = feedIds,
+                read = { rssHubSubscriptionRepository.listSyncSources(feedIds) },
+                replace = { states ->
+                    states.forEach { (feedId, sourceUrl) ->
+                        rssHubSubscriptionRepository.replaceSyncSource(feedId, sourceUrl)
+                    }
+                },
+            ),
+        ) {
+            rssHubSubscriptionRepository.removeFeeds(feedIds)
         }
     }
 
@@ -120,7 +239,11 @@ constructor(
             .queryAllByFeedId(feed.accountId, feed.id)
             .mapTo(hashSetOf(), me.ash.reader.domain.model.article.Article::link)
         val matchedArticles = fetchedArticles.filter { it.link in existingLinks }
-        updateWebsiteArticlesAndInsertNew(feed = feed, fetchedArticles = matchedArticles)
+        // 重新解析修改正文和元数据，也必须同步文章而非仅捕获订阅配置。
+        val scope = SyncLibrarySelection(articleLinksByFeed = mapOf(feed.id to matchedArticles.map { it.link }))
+        withLibraryMutation(feed.accountId, scope) {
+            updateWebsiteArticlesAndInsertNew(feed = feed, fetchedArticles = matchedArticles)
+        }
         return WebsiteReparseResult(
             fetchedCount = fetchedArticles.size,
             updatedCount = matchedArticles.size,

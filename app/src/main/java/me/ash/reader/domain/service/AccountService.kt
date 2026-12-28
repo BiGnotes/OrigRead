@@ -14,6 +14,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.flow.stateIn
@@ -32,11 +33,16 @@ import me.ash.reader.domain.repository.GroupDao
 import me.ash.reader.infrastructure.backup.webdav.ConfigurationChangeNotifier
 import me.ash.reader.infrastructure.di.ApplicationScope
 import me.ash.reader.infrastructure.preference.SettingsProvider
+import me.ash.reader.infrastructure.sync.core.LibrarySyncMutationCapture
+import me.ash.reader.infrastructure.sync.core.SyncRuntimeCoordinator
 import me.ash.reader.ui.ext.DataStoreKey
 import me.ash.reader.ui.ext.dataStore
 import me.ash.reader.ui.ext.getDefaultGroupId
 import me.ash.reader.ui.ext.showToastSuspend
 import me.ash.reader.ui.ext.spacerDollar
+
+// 同一账户切出再切回仍是新的选择，跨异步操作不能仅比较最终 ID。
+internal data class AccountSelection(val accountId: Int?, val generation: Long)
 
 class AccountService
 @Inject
@@ -48,6 +54,8 @@ constructor(
     private val articleDao: ArticleDao,
     @ApplicationScope private val coroutineScope: CoroutineScope,
     private val settingsProvider: SettingsProvider,
+    private val syncMutations: LibrarySyncMutationCapture,
+    private val syncRuntimeCoordinator: SyncRuntimeCoordinator,
 ) {
 
     private val accountIdKey = intPreferencesKey(DataStoreKey.currentAccountId)
@@ -56,12 +64,12 @@ constructor(
 
     private val accountTypeKey = intPreferencesKey(DataStoreKey.currentAccountType)
     private val accountSwitchMutex = Mutex()
-    private val committedAccountId = MutableStateFlow<Int?>(null)
-    @Volatile private var committedAccountIdValue: Int? = null
+    private val selection = MutableStateFlow(AccountSelection(null, 0L))
+    internal val committedSelection = selection.asStateFlow()
 
     val currentAccountIdFlow =
-        combine(settingsProvider.preferencesFlow, committedAccountId) { prefs, override ->
-            override ?: prefs[accountIdKey]
+        combine(settingsProvider.preferencesFlow, selection) { prefs, override ->
+            override.accountId ?: prefs[accountIdKey]
         }
             .stateIn(scope = coroutineScope, started = SharingStarted.Eagerly, initialValue = null)
 
@@ -85,18 +93,21 @@ constructor(
     }
 
     fun getCurrentAccountId(): Int =
-        committedAccountIdValue ?: currentAccountIdFlow.value ?: runBlocking {
+        selection.value.accountId ?: currentAccountIdFlow.value ?: runBlocking {
             currentAccountIdFlow.first { it != null } as Int
         }
 
     private suspend fun persistCurrentAccount(accountId: Int, accountTypeId: Int) {
         accountSwitchMutex.withLock {
+            val previous = selection.value
+            val changed = (previous.accountId ?: currentAccountIdFlow.value) != accountId
             context.dataStore.edit { preferences ->
                 preferences[accountIdKey] = accountId
                 preferences[accountTypeKey] = accountTypeId
             }
-            committedAccountIdValue = accountId
-            committedAccountId.value = accountId
+            // 同步发布账号与代次，A→B→A 即使被 StateFlow 合流也能使旧探测失效。
+            val generation = if (changed) previous.generation + 1L else previous.generation
+            selection.value = AccountSelection(accountId, generation)
             context.dataStore.data.first {
                 it[accountIdKey] == accountId && it[accountTypeKey] == accountTypeId
             }
@@ -106,6 +117,7 @@ constructor(
     suspend fun isNoAccount(): Boolean = accountDao.queryAll().isEmpty()
 
     suspend fun addAccount(account: Account): Account {
+        syncRuntimeCoordinator.purgeOrphanBindings()
         val id = accountDao.insert(account).toInt()
         return account.copy(id = id).also {
             when (it.type) {
@@ -153,23 +165,30 @@ constructor(
     suspend fun migrateOrigReadIdentifiers() {
         if (settingsProvider.dataStore.first()[origReadBrandMigrationKey] == true) return
 
-        accountDao.queryAll()
+        val accounts = accountDao.queryAll()
+        accounts
             .filter { it.type == AccountType.Local && it.name == "Read You" }
             .forEach { accountDao.update(it.copy(name = context.getString(R.string.origread))) }
 
-        accountDao.queryAll().forEach { account ->
+        accounts.forEach { account ->
             val accountId = account.id ?: return@forEach
-            feedDao.queryByLink(
-                accountId = accountId,
-                url = "https://github.com/ReadYouApp/ReadYou/releases.atom",
-            ).forEach { feed ->
-                feedDao.update(
-                    feed.copy(
-                        name = "OrigRead Releases",
-                        icon = "https://github.com/ZGMFX01A.png",
-                        url = "https://github.com/ZGMFX01A/OrigRead/releases.atom",
-                    )
+            val feedsToMigrate =
+                feedDao.queryByLink(
+                    accountId = accountId,
+                    url = "https://github.com/ReadYouApp/ReadYou/releases.atom",
                 )
+            if (feedsToMigrate.isNotEmpty()) {
+                syncMutations.captureLibraryMutation(accountId, me.ash.reader.infrastructure.sync.core.SyncLibrarySelection(feedIds = feedsToMigrate.map { it.id }.toSet())) {
+                    feedsToMigrate.forEach { feed ->
+                        feedDao.update(
+                            feed.copy(
+                                name = "OrigRead Releases",
+                                icon = "https://github.com/ZGMFX01A.png",
+                                url = "https://github.com/ZGMFX01A/OrigRead/releases.atom",
+                            )
+                        )
+                    }
+                }
             }
         }
 
@@ -196,8 +215,10 @@ constructor(
                 }
                 .map(Feed::normalizeRssReadingMode)
 
-        if (feedsToNormalize.isNotEmpty()) {
-            feedDao.updateAll(feedsToNormalize)
+        feedsToNormalize.groupBy(Feed::accountId).forEach { (accountId, feeds) ->
+            syncMutations.captureLibraryMutation(accountId, me.ash.reader.infrastructure.sync.core.SyncLibrarySelection(feedIds = feeds.map { it.id }.toSet())) {
+                feedDao.updateAll(feeds)
+            }
         }
         context.dataStore.edit { preferences ->
             preferences[rssReadingModeMigrationKey] = true
@@ -237,8 +258,10 @@ constructor(
             return false
         }
         val account = accountDao.queryById(accountId) ?: return false
-        accountDao.deleteWithRelatedData(account, articleDao, feedDao, groupDao)
-        val currentId = committedAccountIdValue ?: currentAccountIdFlow.value
+        syncRuntimeCoordinator.detachLocalAccount(accountId) {
+            accountDao.deleteWithRelatedData(account, articleDao, feedDao, groupDao)
+        }
+        val currentId = selection.value.accountId ?: currentAccountIdFlow.value
             ?: context.dataStore.data.first()[accountIdKey]
         if (currentId == null || currentId == accountId) {
             accountDao.queryAll().firstOrNull()?.let {

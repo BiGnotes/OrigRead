@@ -1,5 +1,6 @@
 package me.ash.reader.domain.service
 
+import me.ash.reader.infrastructure.sync.core.SyncLibrarySelection
 import android.util.Log
 import androidx.paging.PagingSource
 import androidx.work.ListenableWorker
@@ -11,6 +12,8 @@ import java.util.UUID
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -83,6 +86,11 @@ abstract class AbstractRssRepository(
 
     open suspend fun clearAuthorization() {}
 
+    /** 日常命令只捕获确定的订阅或级联实体，导入才使用整账户模式。 */
+    protected open suspend fun <T> withLibraryMutation(accountId: Int,
+        scope: SyncLibrarySelection = SyncLibrarySelection(subscriptionsOnly = true),
+        block: suspend () -> T): T = block()
+
     /** 具体协议必须实现固定账户的提交入口，不能退回读取当前账户的旧入口。 */
     open suspend fun subscribe(request: SubscriptionRequest): SubscriptionResult =
         error("此账户不支持添加订阅")
@@ -106,7 +114,9 @@ abstract class AbstractRssRepository(
         destFeed: Feed?, newGroupName: String, accountId: Int = accountService.getCurrentAccountId(),
     ): String {
         return accountId.spacerDollar(UUID.randomUUID().toString()).also {
-            groupDao.insert(Group(id = it, name = newGroupName, accountId = accountId))
+            withLibraryMutation(accountId, SyncLibrarySelection(groupIds = setOf(it))) {
+                groupDao.insert(Group(id = it, name = newGroupName, accountId = accountId))
+            }
             ConfigurationChangeNotifier.notifyChanged("group_added")
         }
     }
@@ -132,7 +142,7 @@ abstract class AbstractRssRepository(
         articleIds
             .takeIf { it.isNotEmpty() }
             ?.chunked(500)
-            ?.forEachIndexed { index, it ->
+            ?.forEachIndexed { _, it ->
                 articleDao.markAsReadByIdSet(accountId, it.toSet(), isUnread)
             }
     }
@@ -177,12 +187,18 @@ abstract class AbstractRssRepository(
 
     fun initSync() = initializeSync(accountService.getCurrentAccount())
 
+    /** 同类型账户共用服务实例，分组查询必须随账户 ID 切换，不能固定首次订阅的账户。 */
+    @OptIn(ExperimentalCoroutinesApi::class)
     fun pullGroups(): Flow<MutableList<Group>> =
-        groupDao.queryAllGroup(accountService.getCurrentAccountId()).flowOn(dispatcherIO)
+        accountService.currentAccountIdFlow.filterNotNull()
+            .flatMapLatest { groupDao.queryAllGroup(it) }
+            .flowOn(dispatcherIO)
 
+    /** 切换账户时取消旧账户的来源观察，避免抽屉及订阅页继续使用旧账户关系。 */
+    @OptIn(ExperimentalCoroutinesApi::class)
     fun pullFeeds(): Flow<MutableList<GroupWithFeed>> =
-        groupDao
-            .queryAllGroupWithFeedAsFlow(accountService.getCurrentAccountId())
+        accountService.currentAccountIdFlow.filterNotNull()
+            .flatMapLatest { groupDao.queryAllGroupWithFeedAsFlow(it) }
             .flowOn(dispatcherIO)
 
     /** 查询门面保留既有列表契约，SQL 分派由独立的范围查询流程负责。 */
@@ -224,7 +240,7 @@ abstract class AbstractRssRepository(
         groupDao.queryAllGroupWithFeed(accountService.getCurrentAccountId())
 
     open suspend fun renameGroup(group: Group) {
-        groupDao.update(group)
+        withLibraryMutation(group.accountId, SyncLibrarySelection(groupIds = setOf(group.id))) { groupDao.update(group) }
         ConfigurationChangeNotifier.notifyChanged("group_updated")
     }
 
@@ -241,18 +257,22 @@ abstract class AbstractRssRepository(
     }
 
     internal suspend fun updateFeed(feed: Feed) {
-        feedDao.update(feed)
+        withLibraryMutation(feed.accountId, SyncLibrarySelection(feedIds = setOf(feed.id))) { feedDao.update(feed) }
         ConfigurationChangeNotifier.notifyChanged("feed_updated")
     }
 
     open suspend fun deleteGroup(group: Group, onlyDeleteNoStarred: Boolean? = false) {
-        if (deleteStoredGroup(group, onlyDeleteNoStarred)) {
+        val scope = SyncLibrarySelection(groupIds = setOf(group.id), cascade = true)
+        val deleted = withLibraryMutation(group.accountId, scope) { deleteStoredGroup(group, onlyDeleteNoStarred) }
+        if (deleted) {
             ConfigurationChangeNotifier.notifyChanged("group_deleted")
         }
     }
 
     open suspend fun deleteFeed(feed: Feed, onlyDeleteNoStarred: Boolean? = false) {
-        if (deleteStoredFeed(feed, onlyDeleteNoStarred)) {
+        val scope = SyncLibrarySelection(feedIds = setOf(feed.id), cascade = true)
+        val deleted = withLibraryMutation(feed.accountId, scope) { deleteStoredFeed(feed, onlyDeleteNoStarred) }
+        if (deleted) {
             ConfigurationChangeNotifier.notifyChanged("feed_deleted")
         }
     }
@@ -261,38 +281,46 @@ abstract class AbstractRssRepository(
         deleteStoredArticles(group, feed, includeStarred)
 
     suspend fun deleteAccountArticles(accountId: Int) {
-        articleDao.deleteByAccountId(accountId)
+        articleDao.clearAccountArticles(accountId)
     }
 
     suspend fun groupParseFullContent(group: Group, isFullContent: Boolean) {
-        feedDao.updateIsFullContentByGroupId(
-            accountService.getCurrentAccountId(),
-            group.id,
-            isFullContent,
-        )
+        withLibraryMutation(group.accountId, SyncLibrarySelection(groupIds = setOf(group.id))) {
+            feedDao.updateIsFullContentByGroupId(
+                group.accountId,
+                group.id,
+                isFullContent,
+            )
+        }
         ConfigurationChangeNotifier.notifyChanged("group_feed_settings")
     }
 
     suspend fun groupOpenInBrowser(group: Group, isBrowser: Boolean) {
-        feedDao.updateIsBrowserByGroupId(accountService.getCurrentAccountId(), group.id, isBrowser)
+        withLibraryMutation(group.accountId, SyncLibrarySelection(groupIds = setOf(group.id))) {
+            feedDao.updateIsBrowserByGroupId(group.accountId, group.id, isBrowser)
+        }
         ConfigurationChangeNotifier.notifyChanged("group_feed_settings")
     }
 
     suspend fun groupAllowNotification(group: Group, isNotification: Boolean) {
-        feedDao.updateIsNotificationByGroupId(
-            accountService.getCurrentAccountId(),
-            group.id,
-            isNotification,
-        )
+        withLibraryMutation(group.accountId, SyncLibrarySelection(groupIds = setOf(group.id))) {
+            feedDao.updateIsNotificationByGroupId(
+                group.accountId,
+                group.id,
+                isNotification,
+            )
+        }
         ConfigurationChangeNotifier.notifyChanged("group_feed_settings")
     }
 
     suspend fun groupMoveToTargetGroup(group: Group, targetGroup: Group) {
-        feedDao.updateTargetGroupIdByGroupId(
-            accountService.getCurrentAccountId(),
-            group.id,
-            targetGroup.id,
-        )
+        withLibraryMutation(group.accountId, SyncLibrarySelection(groupIds = setOf(group.id), feedIds = emptySet())) {
+            feedDao.updateTargetGroupIdByGroupId(
+                group.accountId,
+                group.id,
+                targetGroup.id,
+            )
+        }
         ConfigurationChangeNotifier.notifyChanged("group_feeds_moved")
     }
 

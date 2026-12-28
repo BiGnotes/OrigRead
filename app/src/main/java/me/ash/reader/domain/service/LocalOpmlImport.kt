@@ -24,7 +24,10 @@ internal suspend fun LocalRssService.importOpml(accountId: Int, document: Parsed
             seen.add(SourceUrlNormalizer.comparisonKey(it.url))
         }.map { it.copy(groupId = requireNotNull(targets[it.groupId]).id) }
         val newGroups = targets.values.distinctBy { it.id }.filter { it.id !in existingIds }
-        localSubscriptionDao.insertOpml(newGroups, feeds)
+        val scope = me.ash.reader.infrastructure.sync.core.SyncLibrarySelection(subscriptionsOnly = true)
+        syncMutations.captureLibraryMutation(accountId, scope) {
+            localSubscriptionDao.insertOpml(newGroups, feeds)
+        }
         if (newGroups.isNotEmpty() || feeds.isNotEmpty()) ConfigurationChangeNotifier.notifyChanged("opml_imported")
         OpmlImportResult(feeds.size, document.inputFeedCount - feeds.size)
     }

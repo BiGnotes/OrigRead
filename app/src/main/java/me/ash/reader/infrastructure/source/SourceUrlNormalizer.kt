@@ -1,6 +1,7 @@
 package me.ash.reader.infrastructure.source
 
 import java.net.URI
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import me.ash.reader.domain.model.feed.Feed
 
 /**
@@ -22,7 +23,21 @@ object SourceUrlNormalizer {
             "spm",
         )
 
-    fun comparisonKey(value: String): String {
+    /** 新候选保留业务 query、路径尾斜杠及原转义；HttpUrl 统一 Unicode/空格编码。 */
+    fun syncCandidateKey(value: String): String {
+        val trimmed = value.trim()
+        val url = trimmed.toHttpUrlOrNull() ?: return trimmed
+        return url.newBuilder().fragment(null).build().toString()
+    }
+
+    /** 订阅查重和备份恢复沿用主线规则，与跨设备身份版本分开。 */
+    fun comparisonKey(value: String): String = normalizedKey(value, legacy = false)
+
+    /** 已签名 v1 身份的历史算法；仅用于读取和核对旧 key，不用于创建新映射。 */
+    fun legacyComparisonKey(value: String): String = normalizedKey(value, legacy = true)
+
+    // 已发布的 v1 只在身份匹配中删除非根路径尾斜杠，订阅查重仍区分不同资源。
+    private fun normalizedKey(value: String, legacy: Boolean): String {
         val trimmed = value.trim()
         val uri = runCatching { URI(trimmed) }.getOrNull() ?: return trimmed
         val scheme = uri.scheme?.lowercase() ?: return trimmed
@@ -37,7 +52,7 @@ object SourceUrlNormalizer {
             }
         val path =
             uri.rawPath.orEmpty()
-                .let { if (it == "/") "" else it }
+                .let { if (legacy) it.trimEnd('/') else if (it == "/") "" else it }
         val query = normalizeQuery(uri.rawQuery)
 
         // URI 多参数构造器会再次转义百分号；组件已是 raw，直接拼装后只转义非 ASCII。
