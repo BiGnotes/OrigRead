@@ -109,6 +109,18 @@ fun ArticleFilterSettingsPage(
                         onClick = {},
                     )
                     SettingItem(
+                        title = stringResource(R.string.hide_duplicate_articles),
+                        desc = stringResource(R.string.hide_duplicate_articles_desc),
+                        icon = Icons.Outlined.FilterAlt,
+                        separatedActions = true,
+                        onClick = { viewModel.setHideDuplicates(!uiState.hideDuplicates) },
+                        action = {
+                            OrigReadSwitch(activated = uiState.hideDuplicates) {
+                                viewModel.setHideDuplicates(!uiState.hideDuplicates)
+                            }
+                        },
+                    )
+                    SettingItem(
                         title = stringResource(R.string.view_filtered_articles),
                         desc = stringResource(R.string.view_filtered_articles_desc),
                         icon = Icons.Outlined.History,

@@ -31,6 +31,7 @@ data class ArticleFilterSettingsUiState(
     val stats: ArticleFilterStats = ArticleFilterStats(),
     val filteredArticles: List<FilteredArticleRecord> = emptyList(),
     val filteredArticlesLoading: Boolean = false,
+    val hideDuplicates: Boolean = true,
 )
 
 @HiltViewModel
@@ -50,7 +51,13 @@ class ArticleFilterSettingsViewModel @Inject constructor(
     }
 
     fun reload() {
-        _uiState.update { it.copy(rules = repository.getAll(), stats = repository.getStats()) }
+        _uiState.update {
+            it.copy(
+                rules = repository.getAll(),
+                stats = repository.getStats(),
+                hideDuplicates = repository.isHideDuplicates(),
+            )
+        }
     }
 
     fun addGlobalRule(pattern: String, type: ArticleFilterRuleType): Result<Unit> =
@@ -58,6 +65,11 @@ class ArticleFilterSettingsViewModel @Inject constructor(
             repository.add(pattern, type = type)
             reload()
         }
+
+    fun setHideDuplicates(enabled: Boolean) {
+        repository.setHideDuplicates(enabled)
+        reload()
+    }
 
     fun setEnabled(rule: ArticleFilterRule, enabled: Boolean) {
         repository.setEnabled(rule, enabled)

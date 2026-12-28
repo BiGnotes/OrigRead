@@ -13,6 +13,7 @@ internal data class ArticlePageQuery(
     val isUnread: Boolean,
     val sortAscending: Boolean,
     val content: String = "",
+    val hideDuplicates: Boolean = true,
 )
 
 /** 列表按分组、来源、账户的顺序选择同一组旧 Room 查询。 */
@@ -20,17 +21,29 @@ internal fun ArticleDao.selectArticlePage(query: ArticlePageQuery): PagingSource
     query.groupId?.let { return selectGroupPage(query, it) }
     query.feedId?.let { return selectFeedPage(query, it) }
     return when {
-        query.isStarred -> queryArticleWithFeedWhenIsStarred(query.accountId, true)
-        query.isUnread -> queryArticleWithFeedWhenIsUnread(query.accountId, true, query.sortAscending)
-        else -> queryArticleWithFeedWhenIsAll(query.accountId)
+        query.isStarred -> queryArticleWithFeedWhenIsStarred(
+            query.accountId, true, hideDuplicates = query.hideDuplicates
+        )
+        query.isUnread -> queryArticleWithFeedWhenIsUnread(
+            query.accountId, true, query.sortAscending, query.hideDuplicates
+        )
+        else -> queryArticleWithFeedWhenIsAll(
+            query.accountId, hideDuplicates = query.hideDuplicates
+        )
     }
 }
 
 /** 分组列表保留收藏优先与未读排序语义。 */
 private fun ArticleDao.selectGroupPage(query: ArticlePageQuery, id: String) = when {
-    query.isStarred -> queryArticleWithFeedByGroupIdWhenIsStarred(query.accountId, id, true)
-    query.isUnread -> queryArticleWithFeedByGroupIdWhenIsUnread(query.accountId, id, true, query.sortAscending)
-    else -> queryArticleWithFeedByGroupIdWhenIsAll(query.accountId, id)
+    query.isStarred -> queryArticleWithFeedByGroupIdWhenIsStarred(
+        query.accountId, id, true, hideDuplicates = query.hideDuplicates
+    )
+    query.isUnread -> queryArticleWithFeedByGroupIdWhenIsUnread(
+        query.accountId, id, true, query.sortAscending, query.hideDuplicates
+    )
+    else -> queryArticleWithFeedByGroupIdWhenIsAll(
+        query.accountId, id, hideDuplicates = query.hideDuplicates
+    )
 }
 
 /** 单来源列表与分组列表使用相同状态优先级。 */

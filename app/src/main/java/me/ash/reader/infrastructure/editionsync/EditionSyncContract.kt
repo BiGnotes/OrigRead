@@ -24,8 +24,8 @@ object EditionSyncContract {
         val currentEdition = EditionSyncEdition.fromBuildConfig(edition)
         val channelSuffix = if (channel == "googlePlay") ".google.play" else ""
         return when (currentEdition.opposite()) {
-            EditionSyncEdition.STANDARD -> "me.ash.reader$channelSuffix"
-            EditionSyncEdition.LLM -> "me.ash.reader.llm$channelSuffix"
+            EditionSyncEdition.STANDARD -> "me.ash.reader.dedup$channelSuffix"
+            EditionSyncEdition.LLM -> "me.ash.reader.dedup.llm$channelSuffix"
         }
     }
 }
