@@ -10,7 +10,7 @@ import org.mockito.kotlin.*
 class LlmChatRepositoryReliabilityTest {
     @Test fun `concurrent conversation changes never read and rewrite an old row`() = runTest {
         val dao = mock<LlmChatDao>()
-        val repository = LlmChatRepository(dao)
+        val repository = localRepository(dao)
         val entered = CompletableDeferred<Unit>()
         val release = CompletableDeferred<Unit>()
         val rename = launch { entered.complete(Unit); release.await(); repository.renameConversation("c", " Renamed ") }
@@ -27,7 +27,7 @@ class LlmChatRepositoryReliabilityTest {
     }
     @Test fun `stale generation snapshot does not rewrite history or search state`() = runTest {
         val dao = mock<LlmChatDao>()
-        val repository = LlmChatRepository(dao)
+        val repository = localRepository(dao)
         val message = LlmMessageEntity("m", "c", LlmChatRole.ASSISTANT, "", status = LlmMessageStatus.STREAMING,
             webSearchStatus = WebSearchRequestStatus.TRIGGERED, createdAt = 0, updatedAt = 0)
         repository.setMessagesHistoryActive(listOf("m"), false)
@@ -58,5 +58,20 @@ class LlmChatRepositoryReliabilityTest {
             verify(dao).deleteOrphanCitationAnnotationsForAssistant("m")
         }
         verify(dao, never()).updateMessage(any())
+    }
+
+    /** 保留未绑定空间的会话捕获路径，断言实际 DAO 的局部列写入。 */
+    private fun localRepository(dao: LlmChatDao): LlmChatRepository {
+        val accounts = mock<me.ash.reader.domain.service.AccountService>()
+        val reader = mock<me.ash.reader.infrastructure.db.AndroidDatabase>()
+        val chat = mock<LlmChatDatabase>()
+        val capture = LlmSyncMutationCapture(
+            accountService = accounts, journal = mock(),
+            coordinator = me.ash.reader.infrastructure.sync.core.unboundCoordinator(),
+        )
+        return LlmChatRepository(
+            dao = dao, syncMutations = capture, syncBlobStore = mock(),
+            accountService = accounts, readerDatabase = reader, chatDatabase = chat,
+        )
     }
 }

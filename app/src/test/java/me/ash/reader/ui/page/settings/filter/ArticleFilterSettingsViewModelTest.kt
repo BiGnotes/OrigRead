@@ -1,5 +1,6 @@
 package me.ash.reader.ui.page.settings.filter
 
+import me.ash.reader.infrastructure.sync.core.unboundMutations
 import android.content.Context
 import androidx.lifecycle.viewModelScope
 import java.nio.file.Files
@@ -79,7 +80,7 @@ class ArticleFilterSettingsViewModelTest {
         viewModel = ArticleFilterSettingsViewModel(
             repository = repository, articleFilterEngine = ArticleFilterEngine(repository),
             articleDao = articleDao, feedDao = feedDao, accountService = accountService,
-            ioDispatcher = dispatcher,
+            ioDispatcher = dispatcher, syncMutations = unboundMutations(),
         )
 
         viewModel.loadFilteredArticles()

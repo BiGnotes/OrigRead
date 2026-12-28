@@ -1,5 +1,6 @@
 package me.ash.reader.ui.page.settings
 
+import me.ash.reader.infrastructure.sync.core.unboundMutations
 import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -78,15 +79,17 @@ class RuleDocumentViewModelsTest {
         whenever(settings.settings).thenReturn(MutableStateFlow(AiSettings()))
         jsonViewModel = JsonRulesViewModel(
             repository = jsonRepository, aiRuleGenerationService = mock(),
+            accountService = mock(), syncMutations = unboundMutations(),
             aiSettingsRepository = settings, ioDispatcher = io, mainDispatcher = main,
         )
         websiteViewModel = WebsiteRulesViewModel(
             repository = websiteRepository, websiteHelper = mock(), aiRuleGenerationService = mock(),
+            accountService = mock(), syncMutations = unboundMutations(),
             aiSettingsRepository = settings, ioDispatcher = io, mainDispatcher = main,
         )
         filterViewModel = ArticleFilterSettingsViewModel(
             repository = filterRepository, articleFilterEngine = ArticleFilterEngine(filterRepository),
-            articleDao = mock(), feedDao = mock(), accountService = mock(), ioDispatcher = io,
+            articleDao = mock(), feedDao = mock(), accountService = mock(), ioDispatcher = io, syncMutations = unboundMutations(),
         )
         viewModels += listOf(jsonViewModel, websiteViewModel, filterViewModel)
     }
