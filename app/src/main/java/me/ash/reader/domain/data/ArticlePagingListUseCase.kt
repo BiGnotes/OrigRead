@@ -30,6 +30,7 @@ import me.ash.reader.domain.service.RssService
 import me.ash.reader.infrastructure.android.AndroidStringsHelper
 import me.ash.reader.infrastructure.di.ApplicationScope
 import me.ash.reader.infrastructure.di.IODispatcher
+import me.ash.reader.infrastructure.filter.ArticleDeduplicator
 import me.ash.reader.infrastructure.filter.ArticleFilterEngine
 import me.ash.reader.infrastructure.preference.SettingsProvider
 
@@ -79,6 +80,10 @@ constructor(
                     // 规则变更本身就是重建 Pager 的信号；实际匹配使用 Engine 内已编译规则。
                     filterState
                 }
+                .combine(articleFilterEngine.hideDuplicatesFlow) { filterState, _ ->
+                    // 去重开关变更同样重建 Pager，SQL 与展示层过滤随之切换。
+                    filterState
+                }
                 .collect { filterState ->
                     val searchContent = filterState.searchContent
 
@@ -111,6 +116,8 @@ constructor(
                                                 sortAscending =
                                                     settingsProvider.settings.flowSortUnreadArticles
                                                         .value,
+                                                hideDuplicates =
+                                                    articleFilterEngine.isHideDuplicates(),
                                             )
                                     }
                                 }
@@ -118,8 +125,16 @@ constructor(
                                 .map { pagingData ->
                                     // 历史文章不做物理删除；展示层按当前规则即时隐藏。
                                     // 因此删除/停用规则后，原文章能够自然重新出现。
+                                    // 去重：SQL 层已按 未读 > 收藏 > 最新 选出精确重复的
+                                    // 保留者，这里再拦截链接仅差跟踪参数的变体；每代
+                                    // PagingData 新建 Stream，避免刷新后误杀全部文章。
+                                    val deduplicator =
+                                        if (articleFilterEngine.isHideDuplicates()) {
+                                            ArticleDeduplicator.Stream()
+                                        } else null
                                     pagingData.filter { articleWithFeed ->
-                                        articleFilterEngine.match(articleWithFeed.article) == null
+                                        articleFilterEngine.match(articleWithFeed.article) == null &&
+                                            (deduplicator?.accept(articleWithFeed.article) ?: true)
                                     }
                                 }
                                 .map { it.mapPagingFlowItem(androidStringsHelper) }
