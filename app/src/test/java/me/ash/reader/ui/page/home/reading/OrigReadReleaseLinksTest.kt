@@ -8,11 +8,11 @@ class OrigReadReleaseLinksTest {
     @Test
     fun `builds apk download link from release tag`() {
         val links =
-            "https://github.com/ZGMFX01A/OrigRead/releases/tag/v1.0.1"
+            "https://github.com/BiGnotes/OrigRead/releases/tag/v1.0.1"
                 .toOrigReadReleaseLinks()
 
         assertEquals(
-            "https://github.com/ZGMFX01A/OrigRead/releases/download/v1.0.1/OrigRead-v1.0.1.apk",
+            "https://github.com/BiGnotes/OrigRead/releases/download/v1.0.1/OrigRead-v1.0.1.apk",
             links?.apkDownloadUrl,
         )
     }
@@ -20,11 +20,11 @@ class OrigReadReleaseLinksTest {
     @Test
     fun `supports release tags without v prefix`() {
         val links =
-            "https://github.com/ZGMFX01A/OrigRead/releases/tag/1.0.0"
+            "https://github.com/BiGnotes/OrigRead/releases/tag/1.0.0"
                 .toOrigReadReleaseLinks()
 
         assertEquals(
-            "https://github.com/ZGMFX01A/OrigRead/releases/download/1.0.0/OrigRead-1.0.0.apk",
+            "https://github.com/BiGnotes/OrigRead/releases/download/1.0.0/OrigRead-1.0.0.apk",
             links?.apkDownloadUrl,
         )
     }
@@ -32,17 +32,17 @@ class OrigReadReleaseLinksTest {
     @Test
     fun `X edition builds X apk download link`() {
         val links =
-            "https://github.com/ZGMFX01A/OrigRead/releases/tag/v1.0.1"
+            "https://github.com/BiGnotes/OrigRead/releases/tag/v1.0.1"
                 .toOrigReadReleaseLinks(llmEdition = true)
 
         assertEquals(
-            "https://github.com/ZGMFX01A/OrigRead/releases/download/v1.0.1/OrigRead-X-v1.0.1.apk",
+            "https://github.com/BiGnotes/OrigRead/releases/download/v1.0.1/OrigRead-X-v1.0.1.apk",
             links?.apkDownloadUrl,
         )
     }
 
     @Test
     fun `ignores unrelated github pages`() {
-        assertNull("https://github.com/ZGMFX01A/OrigRead/commits/main".toOrigReadReleaseLinks())
+        assertNull("https://github.com/BiGnotes/OrigRead/commits/main".toOrigReadReleaseLinks())
     }
 }
