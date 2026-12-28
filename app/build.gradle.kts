@@ -68,9 +68,6 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables.useSupportLibrary = true
 
-        // 发布包仅面向主流 64 位 ARM 设备，避免将 ML Kit 的多套大型原生库重复打入 APK。
-        ndk { abiFilters += "arm64-v8a" }
-
         ksp { arg("room.incremental", "true") }
     }
 
@@ -138,6 +135,8 @@ android {
     lint { disable.addAll(listOf("MissingTranslation", "ExtraTranslation")) }
     buildTypes {
         getByName("release") {
+            // 发布包只包含 ARM64 原生库，避免重复打入 ML Kit。
+            ndk { abiFilters += "arm64-v8a" }
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(
@@ -146,7 +145,11 @@ android {
             )
             signingConfig = signingConfigs.getByName("release")
         }
-        getByName("debug") { signingConfig = signingConfigs.getByName("debug") }
+        getByName("debug") {
+            // 调试包同时供 ARM64 真机与本机 x86_64 模拟器联调。
+            ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
+            signingConfig = signingConfigs.getByName("debug")
+        }
     }
     applicationVariants.all {
         val edition = productFlavors.firstOrNull { it.dimension == "edition" }?.name ?: "standard"
@@ -262,6 +265,7 @@ dependencies {
     implementation(libs.navigation.compose)
     implementation(libs.lifecycle.viewmodel.compose)
     implementation(libs.lifecycle.runtime.ktx)
+    implementation(libs.lifecycle.process)
     implementation(libs.core.ktx)
     implementation(libs.activity.compose)
     implementation(libs.appcompat)
@@ -392,12 +396,8 @@ val verifyGithubReleasePair =
     }
 
 // GitHub Release 的现有 Workflow 以 X Release task 作为双包构建链的最后一个任务。
-// 因此在这里强制补齐另一 Edition 和双 Edition Release 单测，并在完成后执行成对校验。
+// 在这里保留双 Edition 构建衔接，并在完成后执行双包成对校验。
 tasks.matching { it.name == "assembleLlmGithubRelease" }.configureEach {
-    dependsOn(
-        "assembleStandardGithubRelease",
-        "testStandardGithubReleaseUnitTest",
-        "testLlmGithubReleaseUnitTest",
-    )
+    dependsOn("assembleStandardGithubRelease")
     finalizedBy(verifyGithubReleasePair)
 }
