@@ -220,7 +220,8 @@ class LocalSourceServiceRssHubFallbackTest : LocalSourceServiceTestFixture() {
             val recovered = service.fetchForSync(feed).feedWithArticle.feed
             assertEquals(originalName.ifBlank { "Recovered title" }, recovered.name)
             assertEquals(recoveredUrl, recovered.url)
-            verify(feedDao).update(recovered)
+            // 批量抓取只返回候选，由来源提交事务决定是否应用。
+            verify(feedDao, never()).update(any())
         }
     }
 }

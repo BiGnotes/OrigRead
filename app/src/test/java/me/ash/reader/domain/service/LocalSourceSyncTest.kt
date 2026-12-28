@@ -97,16 +97,21 @@ class LocalSourceSyncTest {
         val source = mock<LocalSourceService>()
         val feed = Feed(id = "feed", name = "RSS", url = "https://example.com/feed", groupId = "group", accountId = ACCOUNT_ID)
         val filter = mock<ArticleFilterEngine>()
+        val capture = mock<me.ash.reader.infrastructure.sync.core.LibrarySyncMutationCapture>()
         val service = LocalRssService(
             context = mock<Context>(), articleDao = articles, feedDao = feeds, rssHelper = mock(),
             localSourceService = source, websiteHelper = mock(), articleFilterEngine = filter, notificationHelper = mock(),
             groupDao = mock(), ioDispatcher = Dispatchers.Unconfined, defaultDispatcher = Dispatchers.Unconfined,
             workManager = mock(), accountService = account, syncLogger = mock<SyncLogger>(),
+            syncMutations = capture, articleFilterRepository = mock(), websiteParsePreferenceRepository = mock(),
             rssHubSubscriptionRepository = mock(), localSubscriptionDao = mock(), rssHttpCacheDao = mock(),
         )
 
         init {
             runBlocking {
+                whenever(capture.captureLibraryMutation<List<Article>>(eq(ACCOUNT_ID), any(), any())).thenAnswer {
+                    runBlocking { it.getArgument<suspend () -> List<Article>>(2)() }
+                }
                 whenever(account.getAccountById(ACCOUNT_ID)).thenReturn(Account(ACCOUNT_ID, "Local", AccountType.Local))
                 whenever(feeds.queryAll(ACCOUNT_ID)).thenReturn(listOf(feed))
                 whenever(feeds.queryArchivedArticles(feed.id)).thenReturn(emptyList())

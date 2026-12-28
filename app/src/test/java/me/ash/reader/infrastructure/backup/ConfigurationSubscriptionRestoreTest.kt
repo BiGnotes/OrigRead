@@ -1,5 +1,6 @@
 package me.ash.reader.infrastructure.backup
 
+import me.ash.reader.infrastructure.sync.core.unboundMutations
 import android.content.Context
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
@@ -54,6 +55,7 @@ class ConfigurationSubscriptionRestoreTest {
         websiteRuleRepository = mock(), jsonRuleRepository = mock(), articleFilterRepository = mock(),
         websiteParsePreferenceRepository = mock(), rssHubSettingsRepository = mock(), rssHubSubscriptionRepository = mock(),
         translationSettingsRepository = mock(), aiSettingsRepository = mock(), editionBackupExtension = mock(),
+        syncMutations = unboundMutations(),
     )
     private val backup = SubscriptionBackup(
         sourceAccountId = 1,

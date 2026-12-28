@@ -14,7 +14,6 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import me.ash.reader.domain.model.feed.SourceType
 import me.ash.reader.domain.repository.ArticleDao
 import me.ash.reader.domain.repository.FeedDao
 import me.ash.reader.domain.service.LocalRssService
@@ -25,6 +24,7 @@ import me.ash.reader.infrastructure.di.IODispatcher
 import me.ash.reader.infrastructure.di.MainDispatcher
 import me.ash.reader.infrastructure.rss.ReaderCacheHelper
 import me.ash.reader.infrastructure.rss.RssHelper
+import me.ash.reader.infrastructure.sync.core.LibrarySyncMutationCapture
 import me.ash.reader.infrastructure.filter.ArticleFilterRepository
 import me.ash.reader.infrastructure.filter.ArticleFilterRule
 import me.ash.reader.infrastructure.filter.ArticleFilterRuleType
@@ -52,6 +52,7 @@ constructor(
     internal val jsonRuleRepository: JsonRuleRepository,
     internal val jsonSourceHelper: me.ash.reader.infrastructure.json.JsonSourceHelper,
     internal val androidStringsHelper: AndroidStringsHelper,
+    internal val syncMutations: LibrarySyncMutationCapture,
 ) : ViewModel() {
 
     internal val _feedOptionUiState = MutableStateFlow(FeedOptionUiState())
@@ -74,11 +75,11 @@ constructor(
 
     fun hideSourceFilterDialog() = performHideSourceFilterDialog()
 
-    fun addSourceFilter(pattern: String, type: ArticleFilterRuleType): Boolean = performAddSourceFilter(pattern, type)
+    suspend fun addSourceFilter(pattern: String, type: ArticleFilterRuleType): Boolean = performAddSourceFilter(pattern, type)
 
-    fun setSourceFilterEnabled(rule: ArticleFilterRule, enabled: Boolean) = performSetSourceFilterEnabled(rule, enabled)
+    suspend fun setSourceFilterEnabled(rule: ArticleFilterRule, enabled: Boolean) = performSetSourceFilterEnabled(rule, enabled)
 
-    fun deleteSourceFilter(rule: ArticleFilterRule) = performDeleteSourceFilter(rule)
+    suspend fun deleteSourceFilter(rule: ArticleFilterRule) = performDeleteSourceFilter(rule)
 
     fun hideWebsiteParserDialog() = performHideWebsiteParserDialog()
 
@@ -181,7 +182,6 @@ constructor(
     fun delete(callback: () -> Unit = {}) {
         _feedOptionUiState.value.feed?.let {
             applicationScope.launch(ioDispatcher) {
-                articleFilterRepository.deleteByFeed(it.id)
                 rssService.get().deleteFeed(it)
                 withContext(mainDispatcher) { callback() }
             }
@@ -266,7 +266,9 @@ constructor(
         _feedOptionUiState.value.feed?.let { feed ->
             viewModelScope.launch(ioDispatcher) {
                 val icon = rssHelper.queryRssIconLink(feed.url) ?: return@launch
-                feedDao.update(feed.copy(icon = icon))
+                syncMutations.captureLibraryMutation(feed.accountId, me.ash.reader.infrastructure.sync.core.SyncLibrarySelection(feedIds = setOf(feed.id))) {
+                    feedDao.update(feed.copy(icon = icon))
+                }
                 fetchFeed(feed.id)
             }
         }

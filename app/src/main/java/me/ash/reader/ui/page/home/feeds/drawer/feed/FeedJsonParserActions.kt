@@ -1,5 +1,6 @@
 package me.ash.reader.ui.page.home.feeds.drawer.feed
 
+import me.ash.reader.infrastructure.sync.core.LocalConfigStore
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.update
@@ -46,12 +47,18 @@ internal fun FeedOptionViewModel.performInputJsonSourceUrl(url: String) {
 /** 启停仍作用于规则自身；原绑定的选择只通过探测后的确认入口替换。 */
 internal fun FeedOptionViewModel.performSetJsonRuleEnabled(rule: JsonRule, enabled: Boolean) {
     if (_feedOptionUiState.value.jsonRepair.isSaving) return
-    jsonRuleRepository.setEnabled(rule.id, enabled)
     val feed = _feedOptionUiState.value.feed ?: return
     val page = _feedOptionUiState.value.jsonRepair.sourcePageUrl
-    performInputJsonSourceUrl(page)
-    _feedOptionUiState.update { it.copy(jsonConfiguredRules = jsonRuleRepository.findConfiguredRules(page)) }
     applicationScope.launch(ioDispatcher) {
+        syncMutations.captureJsonRulesMutation(
+            accountId = feed.accountId,
+            store = LocalConfigStore(jsonRuleRepository::listSyncRules) { jsonRuleRepository.replaceSyncRules(it) },
+        ) { jsonRuleRepository.setEnabled(rule.id, enabled) }
+        withContext(mainDispatcher) {
+            if (_feedOptionUiState.value.feed?.id != feed.id) return@withContext
+            performInputJsonSourceUrl(page)
+            _feedOptionUiState.update { it.copy(jsonConfiguredRules = jsonRuleRepository.findConfiguredRules(page)) }
+        }
         rssService.forAccount(feed.accountId).doSyncOneTime(accountId = feed.accountId, feedId = feed.id)
     }
 }

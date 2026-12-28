@@ -10,7 +10,7 @@ import kotlinx.coroutines.ensureActive
 /** 在调用方的 IO 调度器上读完整规则文档；关闭流后才交给原规则仓库解析和保存。 */
 internal suspend fun <T> readRuleDocument(
     openInput: () -> InputStream?,
-    importContent: (String) -> T,
+    importContent: suspend (String) -> T,
 ): Result<T> = ruleDocumentResult {
     val content = (openInput() ?: throw IOException("无法打开规则文件供读取"))
         .use { String(it.readBytes(), Charsets.UTF_8) }

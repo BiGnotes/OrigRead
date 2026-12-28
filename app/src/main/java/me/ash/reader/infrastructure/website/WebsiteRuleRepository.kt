@@ -2,7 +2,6 @@ package me.ash.reader.infrastructure.website
 
 import me.ash.reader.infrastructure.backup.webdav.ConfigurationChangeNotifier
 import me.ash.reader.infrastructure.security.SafeRegexGuard
-import me.ash.reader.infrastructure.storage.AtomicJsonFileStore
 import android.content.Context
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.net.URI
@@ -10,12 +9,23 @@ import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import me.ash.reader.infrastructure.db.ConfigDocumentStore
+import me.ash.reader.infrastructure.db.SqliteConfigDocumentStore
+import me.ash.reader.infrastructure.db.FileConfigDocumentStore
 
 /** 保存并读取用户导入的网站解析规则。 */
 @Singleton
-class WebsiteRuleRepository @Inject constructor(
+class WebsiteRuleRepository private constructor(
     @ApplicationContext private val context: Context,
+    private val documents: ConfigDocumentStore,
 ) {
+    /** 生产配置权威值与 Outbox 共用 SQLite 事务。 */
+    @Inject constructor(@ApplicationContext context: Context, documents: SqliteConfigDocumentStore) :
+        this(context, documents as ConfigDocumentStore)
+
+    /** 显式独立规则文件入口，生产 Hilt 不使用该构造。 */
+    constructor(context: Context) : this(context, FileConfigDocumentStore)
+
     private val json = Json {
         ignoreUnknownKeys = true
         prettyPrint = true
@@ -29,6 +39,17 @@ class WebsiteRuleRepository @Inject constructor(
             .associateBy { it.id }
             .values
             .sortedBy { it.name }
+
+    /** Sync 真源：只返回用户持久化层，包含对内置规则的本地覆盖。 */
+    fun listSyncRules(): List<WebsiteRule> = loadCustomRules().sortedBy(WebsiteRule::id)
+
+    /** Remote Snapshot/Operation materialization path. Bypasses mutation capture. */
+    fun replaceSyncRules(rules: List<WebsiteRule>): Int {
+        rules.forEach(::validateRule)
+        val normalized = rules.associateBy(WebsiteRule::id).values.sortedBy(WebsiteRule::id)
+        writeCustomRules(normalized)
+        return normalized.size
+    }
 
     /** 通过写入同 id 的用户规则覆盖内置或既有规则。 */
     @Synchronized
@@ -203,21 +224,19 @@ class WebsiteRuleRepository @Inject constructor(
 
     @Synchronized
     private fun writeCustomRules(rules: List<WebsiteRule>) {
-        AtomicJsonFileStore.writeAtomicText(ruleFile, json.encodeToString(WebsiteRuleBundle(rules = rules)))
+        documents.write(
+            ruleFile,
+            json.encodeToString(WebsiteRuleBundle(rules = rules)),
+        )
     }
 
-    @Synchronized
-    private fun loadCustomRules(): List<WebsiteRule> {
-        if (!ruleFile.exists()) return emptyList()
-        try {
-            val bundle = json.decodeFromString<WebsiteRuleBundle>(ruleFile.readText())
+    private fun loadCustomRules(): List<WebsiteRule> =
+        documents.read(ruleFile, "网站规则") {
+            val bundle = json.decodeFromString<WebsiteRuleBundle>(it)
             require(bundle.schemaVersion == 1) { "不支持的网站规则版本" }
             bundle.rules.forEach(::validateRule)
-            return bundle.rules
-        } catch (cause: Exception) {
-            AtomicJsonFileStore.preserveCorruptAndThrow(ruleFile, "网站规则", cause)
-        }
-    }
+            bundle.rules
+        } ?: emptyList()
 
     @Synchronized
     private fun hostsOverlap(left: List<String>, right: List<String>): Boolean =

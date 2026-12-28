@@ -1,5 +1,6 @@
 package me.ash.reader.ui.page.home.feeds.drawer.feed
 
+import me.ash.reader.infrastructure.sync.core.LocalFeedConfigStore
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -60,17 +61,25 @@ internal fun FeedOptionViewModel.performSelectWebsiteRule(ruleId: String?) {
                     ?.name
                 ?: websiteHelper.getRuleName(selectedId)
         }
-    websiteHelper.setPreferredRule(feed.id, ruleId, selectedRuleName)
-    _feedOptionUiState.update {
-        it.copy(
-            preferredWebsiteRuleId = ruleId,
-            preferredWebsiteRuleName = selectedRuleName,
-            websiteConfiguredRules = websiteHelper.getConfiguredRules(feed.url),
-            websiteParserDialogVisible = false,
-        )
-    }
     applicationScope.launch(ioDispatcher) {
-        rssService.get().doSyncOneTime()
+        val preferences = localRssService.websiteParsePreferenceRepository
+        syncMutations.captureWebsiteParsePreferencesMutation(
+            accountId = feed.accountId,
+            store = LocalFeedConfigStore(
+                feedIds = setOf(feed.id),
+                read = { mapOf(feed.id to preferences.getUserSyncState(feed.id)) },
+                replace = { preferences.applyUserSyncState(feed.id, it[feed.id]) },
+            ),
+        ) { websiteHelper.setPreferredRule(feed.id, ruleId, selectedRuleName) }
+        _feedOptionUiState.update {
+            it.copy(
+                preferredWebsiteRuleId = ruleId,
+                preferredWebsiteRuleName = selectedRuleName,
+                websiteConfiguredRules = websiteHelper.getConfiguredRules(feed.url),
+                websiteParserDialogVisible = false,
+            )
+        }
+        rssService.forAccount(feed.accountId).doSyncOneTime(accountId = feed.accountId, feedId = feed.id)
     }
 }
 

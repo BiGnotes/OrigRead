@@ -1,5 +1,6 @@
 package me.ash.reader.domain.service
 
+import me.ash.reader.infrastructure.sync.core.unboundMutations
 import android.content.Context
 import android.widget.Toast
 import androidx.datastore.core.DataStore
@@ -179,6 +180,8 @@ class AccountServiceDeleteTest {
         articleDao = articleDao,
         coroutineScope = scope,
         settingsProvider = settingsProvider,
+        syncMutations = unboundMutations(),
+        syncRuntimeCoordinator = me.ash.reader.infrastructure.sync.core.unboundCoordinator(),
     )
 
     private companion object {

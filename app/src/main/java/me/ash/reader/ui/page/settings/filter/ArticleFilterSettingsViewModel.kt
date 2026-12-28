@@ -1,5 +1,6 @@
 package me.ash.reader.ui.page.settings.filter
 
+import me.ash.reader.infrastructure.sync.core.LocalConfigStore
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -23,6 +24,7 @@ import me.ash.reader.infrastructure.filter.ArticleFilterRule
 import me.ash.reader.infrastructure.filter.ArticleFilterRuleType
 import me.ash.reader.infrastructure.filter.ArticleFilterStats
 import me.ash.reader.infrastructure.filter.FilteredArticleRecord
+import me.ash.reader.infrastructure.sync.core.LibrarySyncMutationCapture
 import me.ash.reader.ui.page.settings.readRuleDocument
 import me.ash.reader.ui.page.settings.writeRuleDocument
 
@@ -41,6 +43,7 @@ class ArticleFilterSettingsViewModel @Inject constructor(
     private val articleDao: ArticleDao,
     private val feedDao: FeedDao,
     private val accountService: AccountService,
+    private val syncMutations: LibrarySyncMutationCapture,
     @IODispatcher private val ioDispatcher: CoroutineDispatcher,
 ) : ViewModel() {
     private val _uiState = MutableStateFlow(ArticleFilterSettingsUiState())
@@ -60,9 +63,11 @@ class ArticleFilterSettingsViewModel @Inject constructor(
         }
     }
 
-    fun addGlobalRule(pattern: String, type: ArticleFilterRuleType): Result<Unit> =
+    suspend fun addGlobalRule(pattern: String, type: ArticleFilterRuleType): Result<Unit> =
         runCatching {
-            repository.add(pattern, type = type)
+            captureRuleMutation {
+                repository.add(pattern, type = type)
+            }
             reload()
         }
 
@@ -71,13 +76,17 @@ class ArticleFilterSettingsViewModel @Inject constructor(
         reload()
     }
 
-    fun setEnabled(rule: ArticleFilterRule, enabled: Boolean) {
-        repository.setEnabled(rule, enabled)
+    suspend fun setEnabled(rule: ArticleFilterRule, enabled: Boolean) {
+        captureRuleMutation {
+            repository.setEnabled(rule, enabled)
+        }
         reload()
     }
 
-    fun delete(rule: ArticleFilterRule) {
-        repository.delete(rule)
+    suspend fun delete(rule: ArticleFilterRule) {
+        captureRuleMutation {
+            repository.delete(rule)
+        }
         reload()
     }
 
@@ -85,7 +94,7 @@ class ArticleFilterSettingsViewModel @Inject constructor(
     fun importRules(openInput: () -> InputStream?, callback: (Result<Int>) -> Unit) {
         viewModelScope.launch {
             val result = withContext(ioDispatcher) {
-                readRuleDocument(openInput, repository::importRules)
+                readRuleDocument(openInput) { content -> captureRuleMutation { repository.importRules(content) } }
             }
             result.onSuccess { reload() }
             callback(result)
@@ -101,6 +110,13 @@ class ArticleFilterSettingsViewModel @Inject constructor(
             callback(result)
         }
     }
+
+    private suspend fun <T> captureRuleMutation(mutate: () -> T): T =
+        syncMutations.captureFilterRulesMutation(
+            accountId = accountService.getCurrentAccountId(),
+            store = LocalConfigStore(repository::getAll) { repository.replaceRules(it) },
+            mutate = mutate,
+        )
 
     /**
      * 合并两类结果：仍在数据库里但被当前规则隐藏的文章，以及抓取时直接被丢弃的最近记录。
