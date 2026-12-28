@@ -10,8 +10,11 @@ import me.ash.reader.domain.model.article.Article
  * 判定重复，链接为空时退化为标题 + 发布时间。
  *
  * 列表分页查询层（ArticlePagingQueries / ArticleSearchQueries）用 SQL NOT EXISTS
- * 做精确链接去重并按 未读 > 收藏 > 最新 保留一条；本类在展示层再兜底处理链接
- * 仅差跟踪参数等 SQL 难以规范化的情况。
+ * 做精确链接去重并按 未读 > 收藏 > 正文更长 > 最新 保留一条；本类在展示层再兜底
+ * 处理链接仅差跟踪参数等 SQL 难以规范化的情况。
+ *
+ * 正文长度排在未读/收藏之后：已读全文不压过未读摘要，避免未读文章被藏掉；
+ * 同为未读（36 氪多源的典型场景）时全文胜出，一句话摘要被隐藏。
  */
 object ArticleDeduplicator {
 
@@ -77,9 +80,16 @@ object ArticleDeduplicator {
         return articles.filter { it in passthrough || it.id in keptIds }
     }
 
+    /** 正文字段长度；fullContent 已弃用且与 rawDescription 相同，取较大值兜底。 */
+    fun contentLength(article: Article): Int =
+        maxOf(article.rawDescription.length, article.fullContent?.length ?: 0)
+
     private fun isBetter(candidate: Article, existing: Article): Boolean {
         if (candidate.isUnread != existing.isUnread) return candidate.isUnread
         if (candidate.isStarred != existing.isStarred) return candidate.isStarred
+        val candidateLength = contentLength(candidate)
+        val existingLength = contentLength(existing)
+        if (candidateLength != existingLength) return candidateLength > existingLength
         if (candidate.date.time != existing.date.time) {
             return candidate.date.time > existing.date.time
         }
@@ -87,9 +97,11 @@ object ArticleDeduplicator {
     }
 
     /**
-     * 分页流式去重器：一代 PagingData 内先到先得。
-     * SQL 层已按优先级选出精确重复的保留者，这里只拦截规范化后才相同的链接变体，
-     * 因此先到先得不会改变已读/收藏语义。每代 PagingData 必须新建实例。
+     * 分页流式去重器：一代 PagingData 内先到先得，无法替换已发出的条目。
+     * SQL 层已按 未读 > 收藏 > 正文更长 > 最新 选出精确链接重复的保留者，
+     * 这里只拦截规范化后才相同的链接变体；这类变体若摘要副本先到，仍会先显示
+     * 摘要——属于兜底层的已知限制，精确链接（36 氪多源的常态）不受影响。
+     * 每代 PagingData 必须新建实例。
      */
     class Stream {
         private val seen = HashSet<String>()

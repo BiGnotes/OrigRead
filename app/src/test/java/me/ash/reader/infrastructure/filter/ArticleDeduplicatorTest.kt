@@ -52,6 +52,45 @@ class ArticleDeduplicatorTest {
     }
 
     @Test
+    fun `dedupe keeps full text copy over one sentence summary when both unread`() {
+        val summary = article(
+            id = "a", feedId = "latest", isUnread = true,
+            rawDescription = "一句话摘要。",
+        )
+        val fullText = article(
+            id = "b", feedId = "ai", isUnread = true,
+            rawDescription = "全文".repeat(500),
+        )
+
+        // 摘要先到也不能胜出
+        assertEquals(
+            listOf("b"),
+            ArticleDeduplicator.dedupe(listOf(summary, fullText)).map { it.id },
+        )
+        assertEquals(
+            listOf("b"),
+            ArticleDeduplicator.dedupe(listOf(fullText, summary)).map { it.id },
+        )
+    }
+
+    @Test
+    fun `dedupe keeps unread summary over read full text`() {
+        val readFullText = article(
+            id = "a", feedId = "latest", isUnread = false,
+            rawDescription = "全文".repeat(500),
+        )
+        val unreadSummary = article(
+            id = "b", feedId = "ai", isUnread = true,
+            rawDescription = "一句话摘要。",
+        )
+
+        assertEquals(
+            listOf("b"),
+            ArticleDeduplicator.dedupe(listOf(readFullText, unreadSummary)).map { it.id },
+        )
+    }
+
+    @Test
     fun `dedupe falls back to title and date when link is empty`() {
         val first = article(id = "a", feedId = "latest", link = "", title = "同一标题")
         val second = article(id = "b", feedId = "ai", link = "", title = "同一标题")
@@ -99,13 +138,14 @@ class ArticleDeduplicatorTest {
         date: Long = 1_700_000_000_000L,
         isUnread: Boolean = true,
         isStarred: Boolean = false,
+        rawDescription: String = "",
     ): Article =
         Article(
             id = id,
             date = Date(date),
             title = title,
             author = null,
-            rawDescription = "",
+            rawDescription = rawDescription,
             shortDescription = "",
             link = link,
             feedId = feedId,

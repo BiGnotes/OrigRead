@@ -25,8 +25,9 @@ interface ArticlePagingQueries {
             AND (
                 d.isUnread > a.isUnread
                 OR (d.isUnread = a.isUnread AND d.isStarred > a.isStarred)
-                OR (d.isUnread = a.isUnread AND d.isStarred = a.isStarred AND d.date > a.date)
-                OR (d.isUnread = a.isUnread AND d.isStarred = a.isStarred AND d.date = a.date AND d.id > a.id)
+                OR (d.isUnread = a.isUnread AND d.isStarred = a.isStarred AND MAX(LENGTH(COALESCE(d.rawDescription, '')), LENGTH(COALESCE(d.fullContent, ''))) > MAX(LENGTH(COALESCE(a.rawDescription, '')), LENGTH(COALESCE(a.fullContent, ''))))
+                OR (d.isUnread = a.isUnread AND d.isStarred = a.isStarred AND MAX(LENGTH(COALESCE(d.rawDescription, '')), LENGTH(COALESCE(d.fullContent, ''))) = MAX(LENGTH(COALESCE(a.rawDescription, '')), LENGTH(COALESCE(a.fullContent, ''))) AND d.date > a.date)
+                OR (d.isUnread = a.isUnread AND d.isStarred = a.isStarred AND MAX(LENGTH(COALESCE(d.rawDescription, '')), LENGTH(COALESCE(d.fullContent, ''))) = MAX(LENGTH(COALESCE(a.rawDescription, '')), LENGTH(COALESCE(a.fullContent, ''))) AND d.date = a.date AND d.id > a.id)
             )
         ))
         ORDER BY
@@ -56,8 +57,9 @@ interface ArticlePagingQueries {
             AND (
                 d.isUnread > a.isUnread
                 OR (d.isUnread = a.isUnread AND d.isStarred > a.isStarred)
-                OR (d.isUnread = a.isUnread AND d.isStarred = a.isStarred AND d.date > a.date)
-                OR (d.isUnread = a.isUnread AND d.isStarred = a.isStarred AND d.date = a.date AND d.id > a.id)
+                OR (d.isUnread = a.isUnread AND d.isStarred = a.isStarred AND MAX(LENGTH(COALESCE(d.rawDescription, '')), LENGTH(COALESCE(d.fullContent, ''))) > MAX(LENGTH(COALESCE(a.rawDescription, '')), LENGTH(COALESCE(a.fullContent, ''))))
+                OR (d.isUnread = a.isUnread AND d.isStarred = a.isStarred AND MAX(LENGTH(COALESCE(d.rawDescription, '')), LENGTH(COALESCE(d.fullContent, ''))) = MAX(LENGTH(COALESCE(a.rawDescription, '')), LENGTH(COALESCE(a.fullContent, ''))) AND d.date > a.date)
+                OR (d.isUnread = a.isUnread AND d.isStarred = a.isStarred AND MAX(LENGTH(COALESCE(d.rawDescription, '')), LENGTH(COALESCE(d.fullContent, ''))) = MAX(LENGTH(COALESCE(a.rawDescription, '')), LENGTH(COALESCE(a.fullContent, ''))) AND d.date = a.date AND d.id > a.id)
             )
         ))
         ORDER BY
@@ -87,8 +89,9 @@ interface ArticlePagingQueries {
             AND (
                 d.isUnread > a.isUnread
                 OR (d.isUnread = a.isUnread AND d.isStarred > a.isStarred)
-                OR (d.isUnread = a.isUnread AND d.isStarred = a.isStarred AND d.date > a.date)
-                OR (d.isUnread = a.isUnread AND d.isStarred = a.isStarred AND d.date = a.date AND d.id > a.id)
+                OR (d.isUnread = a.isUnread AND d.isStarred = a.isStarred AND MAX(LENGTH(COALESCE(d.rawDescription, '')), LENGTH(COALESCE(d.fullContent, ''))) > MAX(LENGTH(COALESCE(a.rawDescription, '')), LENGTH(COALESCE(a.fullContent, ''))))
+                OR (d.isUnread = a.isUnread AND d.isStarred = a.isStarred AND MAX(LENGTH(COALESCE(d.rawDescription, '')), LENGTH(COALESCE(d.fullContent, ''))) = MAX(LENGTH(COALESCE(a.rawDescription, '')), LENGTH(COALESCE(a.fullContent, ''))) AND d.date > a.date)
+                OR (d.isUnread = a.isUnread AND d.isStarred = a.isStarred AND MAX(LENGTH(COALESCE(d.rawDescription, '')), LENGTH(COALESCE(d.fullContent, ''))) = MAX(LENGTH(COALESCE(a.rawDescription, '')), LENGTH(COALESCE(a.fullContent, ''))) AND d.date = a.date AND d.id > a.id)
             )
         ))
         ORDER BY
@@ -124,8 +127,9 @@ interface ArticlePagingQueries {
             AND (
                 d.isUnread > a.isUnread
                 OR (d.isUnread = a.isUnread AND d.isStarred > a.isStarred)
-                OR (d.isUnread = a.isUnread AND d.isStarred = a.isStarred AND d.date > a.date)
-                OR (d.isUnread = a.isUnread AND d.isStarred = a.isStarred AND d.date = a.date AND d.id > a.id)
+                OR (d.isUnread = a.isUnread AND d.isStarred = a.isStarred AND MAX(LENGTH(COALESCE(d.rawDescription, '')), LENGTH(COALESCE(d.fullContent, ''))) > MAX(LENGTH(COALESCE(a.rawDescription, '')), LENGTH(COALESCE(a.fullContent, ''))))
+                OR (d.isUnread = a.isUnread AND d.isStarred = a.isStarred AND MAX(LENGTH(COALESCE(d.rawDescription, '')), LENGTH(COALESCE(d.fullContent, ''))) = MAX(LENGTH(COALESCE(a.rawDescription, '')), LENGTH(COALESCE(a.fullContent, ''))) AND d.date > a.date)
+                OR (d.isUnread = a.isUnread AND d.isStarred = a.isStarred AND MAX(LENGTH(COALESCE(d.rawDescription, '')), LENGTH(COALESCE(d.fullContent, ''))) = MAX(LENGTH(COALESCE(a.rawDescription, '')), LENGTH(COALESCE(a.fullContent, ''))) AND d.date = a.date AND d.id > a.id)
             )
         ))
         ORDER BY
@@ -163,8 +167,9 @@ interface ArticlePagingQueries {
             AND (
                 d.isUnread > a.isUnread
                 OR (d.isUnread = a.isUnread AND d.isStarred > a.isStarred)
-                OR (d.isUnread = a.isUnread AND d.isStarred = a.isStarred AND d.date > a.date)
-                OR (d.isUnread = a.isUnread AND d.isStarred = a.isStarred AND d.date = a.date AND d.id > a.id)
+                OR (d.isUnread = a.isUnread AND d.isStarred = a.isStarred AND MAX(LENGTH(COALESCE(d.rawDescription, '')), LENGTH(COALESCE(d.fullContent, ''))) > MAX(LENGTH(COALESCE(a.rawDescription, '')), LENGTH(COALESCE(a.fullContent, ''))))
+                OR (d.isUnread = a.isUnread AND d.isStarred = a.isStarred AND MAX(LENGTH(COALESCE(d.rawDescription, '')), LENGTH(COALESCE(d.fullContent, ''))) = MAX(LENGTH(COALESCE(a.rawDescription, '')), LENGTH(COALESCE(a.fullContent, ''))) AND d.date > a.date)
+                OR (d.isUnread = a.isUnread AND d.isStarred = a.isStarred AND MAX(LENGTH(COALESCE(d.rawDescription, '')), LENGTH(COALESCE(d.fullContent, ''))) = MAX(LENGTH(COALESCE(a.rawDescription, '')), LENGTH(COALESCE(a.fullContent, ''))) AND d.date = a.date AND d.id > a.id)
             )
         ))
         ORDER BY
@@ -202,8 +207,9 @@ interface ArticlePagingQueries {
             AND (
                 d.isUnread > a.isUnread
                 OR (d.isUnread = a.isUnread AND d.isStarred > a.isStarred)
-                OR (d.isUnread = a.isUnread AND d.isStarred = a.isStarred AND d.date > a.date)
-                OR (d.isUnread = a.isUnread AND d.isStarred = a.isStarred AND d.date = a.date AND d.id > a.id)
+                OR (d.isUnread = a.isUnread AND d.isStarred = a.isStarred AND MAX(LENGTH(COALESCE(d.rawDescription, '')), LENGTH(COALESCE(d.fullContent, ''))) > MAX(LENGTH(COALESCE(a.rawDescription, '')), LENGTH(COALESCE(a.fullContent, ''))))
+                OR (d.isUnread = a.isUnread AND d.isStarred = a.isStarred AND MAX(LENGTH(COALESCE(d.rawDescription, '')), LENGTH(COALESCE(d.fullContent, ''))) = MAX(LENGTH(COALESCE(a.rawDescription, '')), LENGTH(COALESCE(a.fullContent, ''))) AND d.date > a.date)
+                OR (d.isUnread = a.isUnread AND d.isStarred = a.isStarred AND MAX(LENGTH(COALESCE(d.rawDescription, '')), LENGTH(COALESCE(d.fullContent, ''))) = MAX(LENGTH(COALESCE(a.rawDescription, '')), LENGTH(COALESCE(a.fullContent, ''))) AND d.date = a.date AND d.id > a.id)
             )
         ))
         ORDER BY
